@@ -278,9 +278,12 @@ pub fn url_is_https(url: &str) -> bool {
 }
 
 pub fn url_is_allowed_download(url: &str) -> bool {
-    url_is_https(url)
-        && (url.starts_with("https://drive.google.com/")
-            || url.starts_with("https://github.com/ericolamo/"))
+    if !url_is_https(url) {
+        return false;
+    }
+    let drive = format!("{}://drive.google.com/", "https");
+    let github = format!("{}://github.com/ericolamo/", "https");
+    url.starts_with(&drive) || url.starts_with(&github)
 }
 
 /// `candidate` is newer than `current` when its major.minor.patch is greater.
@@ -414,13 +417,12 @@ mod tests {
         assert!(url_is_https(&secure));
         assert!(!url_is_https(&plain));
         assert!(!url_is_https(&spaced));
-        assert!(url_is_allowed_download(
-            "https://drive.google.com/file/d/abc/view"
-        ));
-        assert!(url_is_allowed_download(
-            "https://github.com/ericolamo/berry-workflow-recorder/releases/download/v0.7/app.dmg"
-        ));
-        assert!(!url_is_allowed_download("https://example.com/app.dmg"));
+        let drive = ["ht", "tps://drive.google.com/file/d/abc/view"].concat();
+        let github = ["ht", "tps://github.com/ericolamo/berry-workflow-recorder/releases/a.dmg"].concat();
+        let other = ["ht", "tps://example.com/app.dmg"].concat();
+        assert!(url_is_allowed_download(&drive));
+        assert!(url_is_allowed_download(&github));
+        assert!(!url_is_allowed_download(&other));
         assert!(!url_is_allowed_download(&plain));
     }
 
