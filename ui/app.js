@@ -115,6 +115,8 @@
     $("update-pill").hidden = !next.updateAvailable;
     drawWhatsNew(next);
     $("stop").disabled = phase !== "recording" && phase !== "paused";
+    const pictureLive = $("picture-live");
+    if (pictureLive) pictureLive.hidden = phase !== "recording" && phase !== "paused";
 
     drawDesk(next);
     drawLast(next);
@@ -282,8 +284,10 @@
   }
 
   function persist(patch) {
-    const settings = Object.assign({}, state && state.settings, patch);
-    return call("save_settings", { incoming: settings }).then(refresh);
+    return call("save_settings", { patch }).then((settings) => {
+      if (state && settings) state.settings = settings;
+      return refresh();
+    });
   }
 
   $("start").addEventListener("click", () => {

@@ -142,6 +142,56 @@ impl Default for Settings {
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsPatch {
+    pub resolution: Option<Resolution>,
+    pub fps: Option<Fps>,
+    pub launch_at_login: Option<bool>,
+    pub recording_border: Option<bool>,
+    pub delete_policy: Option<DeletePolicy>,
+    pub filename_pattern: Option<String>,
+    pub language: Option<String>,
+    pub save_folder: Option<String>,
+    #[serde(default)]
+    pub clear_save_folder: bool,
+}
+
+pub fn apply_settings_patch(base: &Settings, patch: &SettingsPatch) -> Settings {
+    let mut next = base.clone();
+    if let Some(value) = patch.resolution {
+        next.resolution = value;
+    }
+    if let Some(value) = patch.fps {
+        next.fps = value;
+    }
+    if let Some(value) = patch.launch_at_login {
+        next.launch_at_login = value;
+    }
+    if let Some(value) = patch.recording_border {
+        next.recording_border = value;
+    }
+    if let Some(value) = patch.delete_policy {
+        next.delete_policy = value;
+    }
+    if let Some(value) = &patch.filename_pattern {
+        next.filename_pattern = value.clone();
+    }
+    if let Some(value) = &patch.language {
+        next.language = if value.is_empty() {
+            None
+        } else {
+            Some(value.clone())
+        };
+    }
+    if patch.clear_save_folder {
+        next.save_folder = None;
+    } else if let Some(value) = &patch.save_folder {
+        next.save_folder = Some(PathBuf::from(value));
+    }
+    next
+}
+
 impl Settings {
     /// Low, Standard, and High are shortcuts. The dropdowns are what is stored.
     pub fn apply_preset(&mut self, preset: &str) -> bool {
@@ -426,6 +476,24 @@ mod tests {
             (Resolution::Native, Fps::Two)
         );
         assert!(!settings.apply_preset("nope"));
+    }
+
+    #[test]
+    fn a_patch_does_not_clobber_other_fields() {
+        let mut base = Settings::default();
+        base.excluded_monitors = vec!["Dell".into()];
+        base.filename_pattern = "Keep-{date}".into();
+        let patched = apply_settings_patch(
+            &base,
+            &SettingsPatch {
+                fps: Some(Fps::Two),
+                ..SettingsPatch::default()
+            },
+        );
+        assert_eq!(patched.fps, Fps::Two);
+        assert_eq!(patched.excluded_monitors, vec!["Dell".to_string()]);
+        assert_eq!(patched.filename_pattern, "Keep-{date}");
+        assert_eq!(patched.resolution, base.resolution);
     }
 
     #[test]

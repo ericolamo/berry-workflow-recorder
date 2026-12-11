@@ -21,6 +21,17 @@ pub fn take_dirty() -> bool {
     DIRTY.swap(false, Ordering::SeqCst)
 }
 
+pub fn observed_power() -> recorder_core::OsPower {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        recorder_core::OsPower::Known(power_flags())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        recorder_core::OsPower::Unknown
+    }
+}
+
 pub fn power_flags() -> recorder_core::PowerFlags {
     recorder_core::PowerFlags {
         locked: LOCKED.load(Ordering::SeqCst),

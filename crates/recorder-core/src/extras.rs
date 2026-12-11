@@ -18,6 +18,9 @@ pub fn cloud_sync_hint(path: &Path) -> Option<&'static str> {
     if flat.contains("iCloud Drive") {
         return Some("iCloud Drive");
     }
+    if flat.contains("Google Drive") || flat.contains("GoogleDrive") || flat.contains("My Drive") {
+        return Some("Google Drive");
+    }
     for component in path.components() {
         let text = component.as_os_str().to_string_lossy();
         if text.eq_ignore_ascii_case("OneDrive") || text.contains("OneDrive") {
@@ -28,6 +31,12 @@ pub fn cloud_sync_hint(path: &Path) -> Option<&'static str> {
         }
         if text.eq_ignore_ascii_case("Dropbox") {
             return Some("Dropbox");
+        }
+        if text.eq_ignore_ascii_case("Google Drive")
+            || text.eq_ignore_ascii_case("GoogleDrive")
+            || text.eq_ignore_ascii_case("My Drive")
+        {
+            return Some("Google Drive");
         }
         if text.eq_ignore_ascii_case("Mobile Documents") || text.contains("com~apple~CloudDocs") {
             return Some("iCloud");
@@ -227,6 +236,32 @@ pub fn tray_icon(phase: &str) -> TrayIcon {
 }
 
 /// Physical capture pixels to the DIP coordinates a window expects.
+pub fn scrap_is_old(age_secs: u64) -> bool {
+    age_secs >= 14 * 24 * 60 * 60
+}
+
+/// macOS origins are already points. Windows origins are physical pixels and
+/// become DIPs by this monitor's own scale.
+pub fn border_frame(
+    already_points: bool,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    pixel_w: u32,
+    pixel_h: u32,
+) -> (i32, i32, u32, u32) {
+    if already_points || pixel_w == 0 || pixel_h == 0 || width == 0 || height == 0 {
+        return (x, y, width.max(1), height.max(1));
+    }
+    (
+        border_dip(x, pixel_w, width),
+        border_dip(y, pixel_h, height),
+        border_dip(width as i32, pixel_w, width).max(1) as u32,
+        border_dip(height as i32, pixel_h, height).max(1) as u32,
+    )
+}
+
 pub fn border_dip(physical: i32, pixel: u32, logical: u32) -> i32 {
     if pixel == 0 || logical == 0 || pixel == logical {
         return physical;
@@ -287,6 +322,20 @@ mod tests {
             cloud_sync_hint(Path::new("/Users/ada/Dropbox/Desktop")),
             Some("Dropbox")
         );
+        assert_eq!(
+            cloud_sync_hint(Path::new(r"C:\Users\ada\Google Drive\Desktop")),
+            Some("Google Drive")
+        );
+        assert_eq!(
+            cloud_sync_hint(Path::new("/Users/ada/My Drive/Desktop")),
+            Some("Google Drive")
+        );
+        let (x, y, w, h) = border_frame(true, 100, 200, 1440, 900, 2880, 1800);
+        assert_eq!((x, y, w, h), (100, 200, 1440, 900));
+        let (x, y, w, h) = border_frame(false, 200, 100, 1440, 900, 2880, 1800);
+        assert_eq!((x, y, w, h), (100, 50, 720, 450));
+        assert!(!scrap_is_old(13 * 24 * 60 * 60));
+        assert!(scrap_is_old(14 * 24 * 60 * 60));
         assert_eq!(cloud_sync_hint(Path::new("/Users/ada/Desktop")), None);
         assert_eq!(
             cloud_sync_hint(Path::new(

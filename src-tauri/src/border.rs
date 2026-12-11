@@ -4,7 +4,7 @@
 use crate::live::{self, BorderRect};
 use crate::model::Phase;
 use tauri::webview::WebviewWindowBuilder;
-use tauri::{AppHandle, Manager, WebviewUrl};
+use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, WebviewUrl};
 
 const LABELS: [&str; recorder_core::BORDER_SLOT_COUNT] = [
     "border-0", "border-1", "border-2", "border-3", "border-4", "border-5", "border-6", "border-7",
@@ -15,21 +15,17 @@ const LABELS: [&str; recorder_core::BORDER_SLOT_COUNT] = [
 pub fn sync(app: &AppHandle) {
     let snap = live::read();
     let show = snap.phase == Phase::Recording && snap.border_enabled;
-    for label in LABELS {
-        if let Some(window) = app.get_webview_window(label) {
-            let _ = window.close();
+    let mut strips = Vec::new();
+    if show {
+        for rect in snap.borders.iter().take(LABELS.len() / 4) {
+            strips.extend(edge_rects(rect));
         }
     }
-    if !show {
-        return;
-    }
-    for (index, rect) in snap.borders.iter().take(LABELS.len() / 4).enumerate() {
-        let edges = edge_rects(rect);
-        for (edge, (x, y, w, h)) in edges.into_iter().enumerate() {
-            let slot = index * 4 + edge;
-            if slot < LABELS.len() {
-                open_strip(app, LABELS[slot], x, y, w, h);
-            }
+    for (index, label) in LABELS.iter().enumerate() {
+        if let Some((x, y, w, h)) = strips.get(index).copied() {
+            place(app, label, x, y, w, h);
+        } else if let Some(window) = app.get_webview_window(label) {
+            let _ = window.hide();
         }
     }
 }
@@ -48,7 +44,14 @@ fn edge_rects(rect: &BorderRect) -> [(i32, i32, u32, u32); 4] {
     ]
 }
 
-fn open_strip(app: &AppHandle, label: &str, x: i32, y: i32, w: u32, h: u32) {
+fn place(app: &AppHandle, label: &str, x: i32, y: i32, w: u32, h: u32) {
+    if let Some(window) = app.get_webview_window(label) {
+        let _ = window.set_position(LogicalPosition::new(f64::from(x), f64::from(y)));
+        let _ = window.set_size(LogicalSize::new(f64::from(w.max(2)), f64::from(h.max(2))));
+        let _ = window.set_ignore_cursor_events(true);
+        let _ = window.show();
+        return;
+    }
     let mut builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App("border.html".into()))
         .title("Recording")
         .decorations(false)
@@ -72,7 +75,7 @@ fn open_strip(app: &AppHandle, label: &str, x: i32, y: i32, w: u32, h: u32) {
             }
             Err(err) => {
                 crate::logutil::log(&format!("recording border click-through: {err}"));
-                let _ = window.close();
+                let _ = window.hide();
             }
         },
         Err(err) => crate::logutil::log(&format!("recording border: {err}")),

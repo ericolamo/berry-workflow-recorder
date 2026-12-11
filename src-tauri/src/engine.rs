@@ -88,6 +88,9 @@ struct Active {
     disk_held: bool,
     system_held: bool,
     last_note: Option<Instant>,
+    target_width: u32,
+    target_height: u32,
+    generation: u64,
     pending_since: Option<Instant>,
     frames_sent: u32,
     single_fail: u32,
@@ -195,7 +198,7 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
                     let disk_low = disk_is_low(&session.dir, session.bytes_per_frame);
                     explicit_resume(
                         session.power,
-                        OsPower::Unknown,
+                        crate::displays::observed_power(),
                         session.disk_held,
                         disk_low,
                     )
@@ -280,6 +283,13 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
                 post(app, Note::Phase(Phase::Saving));
                 deferred = recover_all(app, &ffmpeg, &rx, true);
             }
+            Some(Command::Border(enabled)) => {
+                if let Some(session) = active.as_mut() {
+                    session.border = enabled;
+                    session.sync_live(session.current_phase());
+                    post(app, Note::Live);
+                }
+            }
             Some(Command::Exclusions(ids)) => {
                 if let Some(session) = active.as_mut() {
                     if session.excluded != ids {
@@ -329,6 +339,7 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
                                     body: crate::i18n::t("dialog.permission.body"),
                                 },
                             );
+                            post(app, Note::Phase(Phase::Paused));
                         }
                     }
                     if disk_is_low(&session.dir, session.bytes_per_frame) && !session.disk_held {
@@ -347,6 +358,12 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
                     }
                     if let Some(flags) = session.take_power_change() {
                         let _ = session.apply_power_flags(&ffmpeg, flags);
+                        let phase = if session.paused {
+                            Phase::Paused
+                        } else {
+                            Phase::Recording
+                        };
+                        post(app, Note::Phase(phase));
                         post(app, Note::Live);
                     }
                     match session.poll_displays(&ffmpeg) {
@@ -589,6 +606,7 @@ fn recover_all(
         })
         .collect();
     dirs.sort();
+    prune_old_scraps(&root);
     if dirs.is_empty() {
         return None;
     }
@@ -598,6 +616,7 @@ fn recover_all(
     let mut deferred = None;
     for dir in dirs {
         if !should_auto_join(dir.join("auto-join.txt").is_file(), manual) {
+            leftover.push(dir.display().to_string());
             continue;
         }
         if manual {
@@ -1276,6 +1295,8 @@ impl Active {
         );
         layout.output_width = output_w;
         layout.output_height = output_h;
+        let target_width = output_w;
+        let target_height = output_h;
         let needed = bytes_needed_to_finish(estimate_8h_bytes(
             settings.fps,
             settings.resolution,
@@ -1349,34 +1370,7 @@ impl Active {
             layout.canvas_height,
             Duration::from_secs(1),
         );
-        let border_rects = desktop
-            .inputs()
-            .iter()
-            .map(|monitor| BorderRect {
-                x: recorder_core::border_dip(
-                    monitor.origin_x,
-                    monitor.pixel_width,
-                    monitor.origin_width,
-                ),
-                y: recorder_core::border_dip(
-                    monitor.origin_y,
-                    monitor.pixel_height,
-                    monitor.origin_height,
-                ),
-                w: recorder_core::border_dip(
-                    monitor.origin_width as i32,
-                    monitor.pixel_width,
-                    monitor.origin_width,
-                )
-                .max(1) as u32,
-                h: recorder_core::border_dip(
-                    monitor.origin_height as i32,
-                    monitor.pixel_height,
-                    monitor.origin_height,
-                )
-                .max(1) as u32,
-            })
-            .collect();
+        let border_rects = border_rects_for(desktop.inputs());
         let last_list = Desktop::list().unwrap_or_else(|_| desktop.descriptions().to_vec());
         let mut session = Self {
             desktop,
@@ -1408,6 +1402,9 @@ impl Active {
             disk_held: false,
             system_held: false,
             last_note: None,
+            target_width,
+            target_height,
+            generation: live::begin_generation(),
             pending_since: None,
             frames_sent: 0,
             single_fail: 0,
@@ -1652,41 +1649,18 @@ impl Active {
             },
         )
         .map_err(|err| err.to_string())?;
-        let (output_w, output_h) = scaled_output(
-            layout.canvas_width,
-            layout.canvas_height,
-            self.resolution,
-        );
+        let (output_w, output_h) = if self.target_width >= 2 && self.target_height >= 2 {
+            (self.target_width, self.target_height)
+        } else {
+            scaled_output(
+                layout.canvas_width,
+                layout.canvas_height,
+                self.resolution,
+            )
+        };
         layout.output_width = output_w;
         layout.output_height = output_h;
-        self.border_rects = desktop
-            .inputs()
-            .iter()
-            .map(|monitor| BorderRect {
-                x: recorder_core::border_dip(
-                    monitor.origin_x,
-                    monitor.pixel_width,
-                    monitor.origin_width,
-                ),
-                y: recorder_core::border_dip(
-                    monitor.origin_y,
-                    monitor.pixel_height,
-                    monitor.origin_height,
-                ),
-                w: recorder_core::border_dip(
-                    monitor.origin_width as i32,
-                    monitor.pixel_width,
-                    monitor.origin_width,
-                )
-                .max(1) as u32,
-                h: recorder_core::border_dip(
-                    monitor.origin_height as i32,
-                    monitor.pixel_height,
-                    monitor.origin_height,
-                )
-                .max(1) as u32,
-            })
-            .collect();
+        self.border_rects = border_rects_for(desktop.inputs());
         self.placeholder = false;
         self.black_streak = 0;
         self.desktop = desktop;
@@ -1722,15 +1696,13 @@ impl Active {
             self.frames_sent = self.frames_sent.saturating_add(1);
             let elapsed = self.elapsed.as_secs_f64()
                 + self.stretch.map(|start| start.elapsed().as_secs_f64()).unwrap_or(0.0);
-            if elapsed >= 60.0
+            let behind = elapsed >= 60.0
                 && pace_is_behind(
                     self.frames_sent,
                     elapsed,
                     1.0 / self.frame_interval.as_secs_f64().max(0.05),
-                )
-            {
-                live::set_pace_warning(true);
-            }
+                );
+            live::set_pace_warning(behind);
             let borrowed: Vec<FramePixels<'_>> = grabbed
                 .iter()
                 .map(|frame| FramePixels {
@@ -1873,6 +1845,25 @@ enum Note {
     Exit,
 }
 
+fn border_rects_for(inputs: &[recorder_core::MonitorInput]) -> Vec<BorderRect> {
+    let points = cfg!(target_os = "macos");
+    inputs
+        .iter()
+        .map(|monitor| {
+            let (x, y, w, h) = recorder_core::border_frame(
+                points,
+                monitor.origin_x,
+                monitor.origin_y,
+                monitor.origin_width,
+                monitor.origin_height,
+                monitor.pixel_width,
+                monitor.pixel_height,
+            );
+            BorderRect { x, y, w, h }
+        })
+        .collect()
+}
+
 fn native_layout(layout: &Layout) -> Layout {
     let mut native = layout.clone();
     native.output_width = native.canvas_width.max(2);
@@ -1926,6 +1917,28 @@ fn file_mtime_ms(path: &Path) -> u64 {
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(0))
         .unwrap_or(0)
+}
+
+fn prune_old_scraps(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("kept-") {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|time| time.elapsed().ok())
+            .is_some_and(|age| recorder_core::scrap_is_old(age.as_secs()));
+        if old {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 fn reconcile_published(dir: &Path) {
@@ -1995,8 +2008,17 @@ fn release_published_segments(dir: &Path, included: &[String]) {
 }
 
 fn post(app: &AppHandle, note: Note) {
+    let generation = live::generation();
     let handle = app.clone();
-    let _ = app.clone().run_on_main_thread(move || match note {
+    let _ = app.clone().run_on_main_thread(move || {
+        let stale = matches!(
+            note,
+            Note::Phase(_) | Note::Finished { .. }
+        ) && live::generation() != generation;
+        if stale {
+            return;
+        }
+        match note {
         Note::Live => crate::border::sync(&handle),
         Note::Phase(phase) => ui::apply_phase(&handle, phase),
         Note::Info { title, body } => ui::dialog(&title, &body),
@@ -2018,5 +2040,6 @@ fn post(app: &AppHandle, note: Note) {
             }));
         }
         Note::Exit => ui::allow_exit_and_quit(&handle),
+        }
     });
 }

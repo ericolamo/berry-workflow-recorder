@@ -35,6 +35,16 @@ pub fn acquire(dir: &Path) -> Startup {
     Startup::ExitQuietly
 }
 
+pub fn take_quit_request(dir: &Path) -> bool {
+    let path = dir.join("quit.request");
+    if path.is_file() {
+        let _ = fs::remove_file(path);
+        true
+    } else {
+        false
+    }
+}
+
 pub fn take_show_request(dir: &Path) -> bool {
     let path = dir.join("show.request");
     if path.is_file() {

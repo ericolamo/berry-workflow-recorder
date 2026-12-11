@@ -10,6 +10,9 @@ pub fn set_enabled(enabled: bool) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
+    if recorder_core::is_app_translocated(&exe) {
+        return;
+    }
     if enabled {
         enable(&exe);
     } else {

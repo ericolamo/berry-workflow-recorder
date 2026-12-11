@@ -68,7 +68,7 @@ pub fn offer() -> Option<UpdateOffer> {
 }
 
 pub fn open_in_browser(url: &str) -> Result<(), String> {
-    if !url_is_https(url) {
+    if !url_is_allowed_download(url) {
         return Err("refused".into());
     }
     #[cfg(windows)]
@@ -196,7 +196,7 @@ fn check(current: &str) -> Result<Option<UpdateOffer>, String> {
         return Ok(None);
     }
     let url = pick_url(&manifest);
-    if url_is_https(&url) {
+    if url_is_allowed_download(&url) {
         Ok(Some(UpdateOffer {
             version: manifest.version,
             url,
@@ -275,6 +275,12 @@ fn pick_url(manifest: &Manifest) -> String {
 pub fn url_is_https(url: &str) -> bool {
     url.starts_with("https://")
         && !url.chars().any(|ch| ch.is_whitespace() || ch == '"' || ch == '\'')
+}
+
+pub fn url_is_allowed_download(url: &str) -> bool {
+    url_is_https(url)
+        && (url.starts_with("https://drive.google.com/")
+            || url.starts_with("https://github.com/ericolamo/"))
 }
 
 /// `candidate` is newer than `current` when its major.minor.patch is greater.
@@ -408,6 +414,14 @@ mod tests {
         assert!(url_is_https(&secure));
         assert!(!url_is_https(&plain));
         assert!(!url_is_https(&spaced));
+        assert!(url_is_allowed_download(
+            "https://drive.google.com/file/d/abc/view"
+        ));
+        assert!(url_is_allowed_download(
+            "https://github.com/ericolamo/berry-workflow-recorder/releases/download/v0.7/app.dmg"
+        ));
+        assert!(!url_is_allowed_download("https://example.com/app.dmg"));
+        assert!(!url_is_allowed_download(&plain));
     }
 
     #[test]

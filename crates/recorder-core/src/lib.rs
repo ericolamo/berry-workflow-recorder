@@ -18,10 +18,12 @@ mod spawn;
 
 pub use composite::{render_frame, CompositeError, FramePixels};
 pub use extras::{
-    apply_power, automatic_resume, border_dip, bytes_needed_to_finish, bytes_needed_to_reencode,
+    apply_power, automatic_resume, border_dip, border_frame, bytes_needed_to_finish,
+    bytes_needed_to_reencode,
     cloud_sync_hint, counts_as_save_failure, explicit_resume, icloud_desktop_and_documents,
     is_app_translocated, keep_waiting_for_encoder, manifest_body_ok, may_terminate_recorded,
-    merge_notices, pace_is_behind, prefix_long_path, quit_should_join, should_quarantine,
+    merge_notices, pace_is_behind, prefix_long_path, quit_should_join, scrap_is_old,
+    should_quarantine,
     stable_long_enough, tray_icon, HoldState, OsPower, PowerEvent, PowerFlags, RecoveryReport,
     ResumeChoice, TrayIcon,
     BORDER_SLOT_COUNT,
@@ -59,6 +61,7 @@ pub use session::{
     elapsed_open_ms, join_attempts, list_segment_names, mp4_duration_secs, mp4_looks_finalized,
     parse_segment_index, read_manifest, read_published_marker, remove_session_dir, segment_fault,
     segment_fault_for, segment_fault_timed, segment_name, segments_not_published, should_auto_join,
+    drop_for_slow_capture,
     write_manifest, write_published_marker,
     JoinedFile, Manifest, MonitorRecord, RecoveryAction, RecoveryInput, SegmentFault, SegmentNote,
     SegmentReadability, SessionError, JOINED_FILE_NAME, PUBLISHED_MARKER,
@@ -68,6 +71,7 @@ pub use spawn::{command, CREATE_NO_WINDOW};
 pub use settings::{
     estimate_8h_bytes, estimate_bytes, parse_settings, recording_file, render_stem,
     sanitize_computer, scaled_output, settings_json, validate_pattern, validate_save_folder,
-    DeletePolicy, Fps, PatternError, Resolution, Settings, DEFAULT_PATTERN,
+    apply_settings_patch, DeletePolicy, Fps, PatternError, Resolution, Settings, SettingsPatch,
+    DEFAULT_PATTERN,
     REFERENCE_CANVAS_HEIGHT, REFERENCE_CANVAS_WIDTH,
 };

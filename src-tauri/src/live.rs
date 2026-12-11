@@ -34,6 +34,7 @@ pub struct Live {
     pub notice: Option<Notice>,
     pub lock_hold: bool,
     pub pace_warning: bool,
+    pub generation: u64,
 }
 
 impl Live {
@@ -50,6 +51,7 @@ impl Live {
             notice: None,
             lock_hold: false,
             pace_warning: false,
+            generation: 0,
         }
     }
 
@@ -84,6 +86,8 @@ pub fn read() -> LiveSnapshot {
         phase: live.phase,
         elapsed: live.elapsed_now(),
         estimated_bytes: live.estimated_bytes(),
+        bytes_per_frame: live.bytes_per_frame,
+        frame_interval: live.frame_interval,
         border_enabled: live.border_enabled,
         borders: live.borders.clone(),
         monitors: live.monitors.clone(),
@@ -128,6 +132,16 @@ pub fn set_session(
     live.borders = borders;
 }
 
+pub fn generation() -> u64 {
+    lock().generation
+}
+
+pub fn begin_generation() -> u64 {
+    let mut live = lock();
+    live.generation = live.generation.wrapping_add(1);
+    live.generation
+}
+
 pub fn set_phase(phase: Phase) {
     let mut live = lock();
     live.phase = phase;
@@ -137,6 +151,8 @@ pub fn set_phase(phase: Phase) {
         live.bytes_per_frame = 0;
         live.borders.clear();
         live.border_enabled = false;
+        live.lock_hold = false;
+        live.pace_warning = false;
     }
     if phase != Phase::Recording {
         live.borders.clear();
@@ -147,6 +163,8 @@ pub struct LiveSnapshot {
     pub phase: Phase,
     pub elapsed: Duration,
     pub estimated_bytes: u64,
+    pub bytes_per_frame: u64,
+    pub frame_interval: Duration,
     pub border_enabled: bool,
     pub borders: Vec<BorderRect>,
     pub monitors: Vec<MonitorInput>,

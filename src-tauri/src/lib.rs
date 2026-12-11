@@ -106,6 +106,12 @@ pub fn run() {
                         let app = watcher.clone();
                         let _ = watcher.run_on_main_thread(move || ui::show_main(&app));
                     }
+                    if instance::take_quit_request(&paths::data_dir()) {
+                        let app = watcher.clone();
+                        let _ = watcher.run_on_main_thread(move || {
+                            ui::send_command(&app, Command::Quit);
+                        });
+                    }
                 })
                 .map_err(|err| -> Box<dyn std::error::Error> { Box::new(err) })?;
             ui::show_main(app.handle());

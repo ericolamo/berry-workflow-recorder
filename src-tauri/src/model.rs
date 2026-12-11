@@ -16,4 +16,6 @@ pub enum Command {
     Recover,
     /// Replace the exclusion list and rotate the open segment when it changes.
     Exclusions(Vec<String>),
+    /// Show or hide the red border without waiting for the next Start.
+    Border(bool),
 }

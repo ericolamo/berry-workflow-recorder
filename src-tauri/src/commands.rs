@@ -105,7 +105,7 @@ pub fn snapshot() -> Snapshot {
         phase: phase_name(live.phase),
         elapsed_ms: u64::try_from(live.elapsed.as_millis()).unwrap_or(u64::MAX),
         estimated_bytes: live.estimated_bytes,
-        estimate_8h_bytes: estimate_8h_bytes(settings.fps, settings.resolution, canvas_w, canvas_h),
+        estimate_8h_bytes: session_day_estimate(&live, settings.fps, settings.resolution, canvas_w, canvas_h),
         monitors,
         canvas_width: canvas_w,
         canvas_height: canvas_h,
@@ -201,13 +201,13 @@ pub fn refresh_monitors() -> Result<(), String> {
 
 #[tauri::command]
 pub fn set_monitor_included(app: AppHandle, id: String, included: bool) -> Settings {
-    let mut settings = settings_file::load();
-    if included {
-        settings.excluded_monitors.retain(|item| item != &id);
-    } else if !settings.excluded_monitors.iter().any(|item| item == &id) {
-        settings.excluded_monitors.push(id);
-    }
-    settings_file::save(&settings);
+    let settings = settings_file::update(|settings| {
+        if included {
+            settings.excluded_monitors.retain(|item| item != &id);
+        } else if !settings.excluded_monitors.iter().any(|item| item == &id) {
+            settings.excluded_monitors.push(id.clone());
+        }
+    });
     ui::send_command(
         &app,
         Command::Exclusions(settings.excluded_monitors.clone()),
@@ -289,23 +289,36 @@ fn warn_unwritable(folder: &Path, message: &str) {
 }
 
 #[tauri::command]
-pub fn save_settings(incoming: Settings) -> Result<Settings, String> {
-    validate_pattern(&incoming.filename_pattern).map_err(|err| pattern_text(&err))?;
-    if let Some(folder) = &incoming.save_folder {
-        validate_save_folder(folder).map_err(|err| pattern_text(&err))?;
+pub fn save_settings(app: AppHandle, patch: recorder_core::SettingsPatch) -> Result<Settings, String> {
+    if let Some(pattern) = &patch.filename_pattern {
+        validate_pattern(pattern).map_err(|err| pattern_text(&err))?;
     }
-    settings_file::save(&incoming);
-    autostart::set_enabled(incoming.launch_at_login);
-    Ok(incoming)
+    if let Some(folder) = &patch.save_folder {
+        validate_save_folder(std::path::Path::new(folder)).map_err(|err| pattern_text(&err))?;
+    }
+    let border = patch.recording_border;
+    let login = patch.launch_at_login;
+    let settings = settings_file::update(|current| {
+        *current = recorder_core::apply_settings_patch(current, &patch);
+    });
+    if let Some(enabled) = login {
+        autostart::set_enabled(enabled);
+    }
+    if let Some(enabled) = border {
+        ui::send_command(&app, Command::Border(enabled));
+    }
+    Ok(settings)
 }
 
 #[tauri::command]
 pub fn apply_preset(name: String) -> Result<Settings, String> {
-    let mut settings = settings_file::load();
-    if !settings.apply_preset(&name) {
+    let mut known = false;
+    let settings = settings_file::update(|settings| {
+        known = settings.apply_preset(&name);
+    });
+    if !known {
         return Err(crate::i18n::t("preset.unknown"));
     }
-    settings_file::save(&settings);
     Ok(settings)
 }
 
@@ -349,7 +362,7 @@ pub fn open_recording_folder() -> Result<(), String> {
 pub fn open_saved_file() -> Result<(), String> {
     let path = store::latest()
         .or_else(|| live::read().notice.and_then(|notice| notice.path))
-        .ok_or_else(|| "There is no recording to open.".to_string())?;
+        .ok_or_else(|| crate::i18n::t("dialog.noFile"))?;
     open_target(&path, true)
 }
 
@@ -394,9 +407,9 @@ pub fn set_language(app: AppHandle, language: String) -> Result<String, String> 
     if language != "en" && language != "zh-TW" {
         return Err("unknown language".into());
     }
-    let mut settings = settings_file::load();
-    settings.language = Some(language.clone());
-    settings_file::save(&settings);
+    settings_file::update(|settings| {
+        settings.language = Some(language.clone());
+    });
     crate::i18n::apply(Some(language.clone()));
     ui::relabel(&app);
     Ok(language)
@@ -473,7 +486,24 @@ pub fn computer_name() -> String {
             return name;
         }
     }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let mut buffer = [0u8; 256];
+        let rc = unsafe { gethostname(buffer.as_mut_ptr() as *mut i8, buffer.len()) };
+        if rc == 0 {
+            let end = buffer.iter().position(|byte| *byte == 0).unwrap_or(buffer.len());
+            let name = String::from_utf8_lossy(&buffer[..end]).trim().to_string();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+    }
     String::from("computer")
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+extern "C" {
+    fn gethostname(buffer: *mut i8, len: usize) -> i32;
 }
 
 fn open_folder(folder: &Path) -> Result<(), String> {
@@ -557,6 +587,21 @@ mod shell_tests {
         assert!(args[0].contains('&'));
         assert!(args[0].contains('王'));
     }
+}
+
+fn session_day_estimate(
+    live: &crate::live::LiveSnapshot,
+    fps: recorder_core::Fps,
+    resolution: recorder_core::Resolution,
+    canvas_w: u32,
+    canvas_h: u32,
+) -> u64 {
+    if matches!(live.phase, Phase::Recording | Phase::Paused) && live.bytes_per_frame > 0 {
+        let interval = live.frame_interval.as_secs_f64().max(0.05);
+        let frames = ((8.0 * 3600.0) / interval).round() as u64;
+        return live.bytes_per_frame.saturating_mul(frames);
+    }
+    estimate_8h_bytes(fps, resolution, canvas_w, canvas_h)
 }
 
 fn pattern_text(err: &recorder_core::PatternError) -> String {

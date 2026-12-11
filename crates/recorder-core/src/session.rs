@@ -267,19 +267,30 @@ pub fn segment_fault_timed(
     opened_unix_ms: u64,
     file_mtime_unix_ms: u64,
 ) -> Option<SegmentFault> {
-    if let Some(fault) = segment_fault(path) {
-        return Some(fault);
+    match segment_fault(path) {
+        None => None,
+        Some(SegmentFault::Unfinished) => {
+            let open_secs =
+                elapsed_open_ms(open_ms, opened_unix_ms, file_mtime_unix_ms) as f64 / 1000.0;
+            if open_secs > 1.0 {
+                let container = mp4_duration_secs(path).unwrap_or(0.0);
+                if container > 0.0 && !duration_matches_open(open_secs, container) {
+                    return Some(SegmentFault::Unfinished);
+                }
+            }
+            Some(SegmentFault::Unfinished)
+        }
+        other => other,
     }
-    let open_secs = elapsed_open_ms(open_ms, opened_unix_ms, file_mtime_unix_ms) as f64 / 1000.0;
-    if open_secs <= 1.0 {
-        return None;
+}
+
+/// A finalized segment is never dropped for being slower than wall clock.
+/// That comparison is only a hint for a file that did not finish.
+pub fn drop_for_slow_capture(finalized: bool, open_secs: f64, container_secs: f64) -> bool {
+    if finalized {
+        return false;
     }
-    let container = mp4_duration_secs(path).unwrap_or(0.0);
-    if duration_matches_open(open_secs, container) {
-        None
-    } else {
-        Some(SegmentFault::Unfinished)
-    }
+    open_secs > 1.0 && !duration_matches_open(open_secs, container_secs)
 }
 
 /// Startup should not repeat a join that already failed. A manual retry may.
@@ -828,6 +839,20 @@ mod tests {
         assert!(should_auto_join(false, false));
         assert!(!should_auto_join(true, false));
         assert!(should_auto_join(true, true));
+        assert!(!drop_for_slow_capture(true, 12.0 * 60.0, 8.0 * 60.0));
+        assert!(drop_for_slow_capture(false, 12.0 * 60.0, 5.0));
+    }
+
+    #[test]
+    fn a_slow_finalized_segment_is_kept() {
+        let dir = scratch();
+        let path = dir.join("slow.mp4");
+        let mut bytes = iso_box(b"ftyp", b"isom");
+        bytes.extend(iso_box(b"moov", b"avc1"));
+        fs::write(&path, bytes).unwrap();
+        assert!(segment_fault(&path).is_none());
+        assert!(segment_fault_timed(&path, 12 * 60 * 1000, 1_000, 13 * 60 * 1000).is_none());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

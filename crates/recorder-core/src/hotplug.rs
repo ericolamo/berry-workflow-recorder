@@ -72,18 +72,20 @@ pub fn refresh_needed(current: &[DisplayDesc], observed: &[DisplayDesc], black_s
 
 pub fn stable_id(desc: &DisplayDesc, group: &[DisplayDesc]) -> String {
     let name = desc.name.trim();
-    if name.is_empty() {
-        return desc.handle.clone();
+    if !name.is_empty() {
+        let copies = group
+            .iter()
+            .filter(|other| other.name.trim() == name)
+            .count();
+        if copies <= 1 {
+            return name.to_string();
+        }
     }
-    let copies = group
-        .iter()
-        .filter(|other| other.name.trim() == name)
-        .count();
-    if copies <= 1 {
-        name.to_string()
-    } else {
-        format!("{name} @{},{}", desc.origin_x, desc.origin_y)
+    let device = desc.handle.trim();
+    if !device.is_empty() {
+        return device.to_string();
     }
+    name.to_string()
 }
 
 pub fn is_excluded(desc: &DisplayDesc, group: &[DisplayDesc], excluded: &[String]) -> bool {
