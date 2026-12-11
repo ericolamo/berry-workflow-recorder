@@ -241,37 +241,47 @@ mod macos {
         let mut unlock_token = 0i32;
         let mut sleep_token = 0i32;
         let mut wake_token = 0i32;
+        let mut registered = 0u32;
         unsafe {
             if notify_register_file_descriptor(
                 c"com.apple.screenIsLocked".as_ptr(),
                 &mut fd,
                 0,
                 &mut lock_token,
-            ) != 0
+            ) == 0
             {
-                return;
+                registered += 1;
             }
             if notify_register_file_descriptor(
                 c"com.apple.screenIsUnlocked".as_ptr(),
                 &mut fd,
                 0,
                 &mut unlock_token,
-            ) != 0
-                || notify_register_file_descriptor(
-                    c"com.apple.system.powermanagement.sleep".as_ptr(),
-                    &mut fd,
-                    0,
-                    &mut sleep_token,
-                ) != 0
-                || notify_register_file_descriptor(
-                    c"com.apple.system.powermanagement.wake".as_ptr(),
-                    &mut fd,
-                    0,
-                    &mut wake_token,
-                ) != 0
+            ) == 0
             {
-                return;
+                registered += 1;
             }
+            if notify_register_file_descriptor(
+                c"com.apple.system.powermanagement.sleep".as_ptr(),
+                &mut fd,
+                0,
+                &mut sleep_token,
+            ) == 0
+            {
+                registered += 1;
+            }
+            if notify_register_file_descriptor(
+                c"com.apple.system.powermanagement.wake".as_ptr(),
+                &mut fd,
+                0,
+                &mut wake_token,
+            ) == 0
+            {
+                registered += 1;
+            }
+        }
+        if registered == 0 || fd < 0 {
+            return;
         }
         let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
         let mut buf = [0u8; 4];

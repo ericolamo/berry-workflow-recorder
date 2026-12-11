@@ -142,6 +142,7 @@
   "join.batch": "沒有可以分批接合的內容。",
   "join.checkout": "先前的檔案沒有通過檢查。",
   "join.kept": "片段仍在 {path}，下次開啟時會再試一次。",
+  "join.leftOut": "沒有放進檔案的片段：{names}。那些片段仍留在 {path}。",
   "dialog.nothing.body": "沒有存下任何畫面。",
   "dialog.nameFail": "無法為錄製命名（{message}）。接合後的檔案仍在 {path}。",
   "dialog.diskLow": "磁碟快滿了，錄製已暫停。清出空間後再按繼續。",

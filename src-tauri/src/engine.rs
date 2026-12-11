@@ -11,20 +11,21 @@ use crate::settings_file;
 use crate::ui;
 use chrono::Local;
 use recorder_core::{
-    bytes_needed_to_finish, bytes_needed_to_reencode, command, concat_args, concat_attempts,
-    concat_pad_script_args, concat_script, decide_recovery, deliver_recording, displays_changed,
-    duration_is_acceptable, duration_probe_args, encode_segment_args, estimate_8h_bytes,
-    estimate_bytes, fallback_folders, ffmpeg_error_summary, handles_changed,
-    keep_waiting_for_encoder, merge_notices, pace_is_behind, stable_long_enough, included_inputs,
-    join_batches, join_plan, layout_monitors, list_segment_names, mp4_duration_secs,
-    mp4_looks_finalized, normalize_segment_args, pad_filter_graph, parse_media_duration,
-    parse_segment_index, read_manifest, read_published_marker, recording_file, reencode_scale_args,
-    refresh_needed, remove_session_dir, render_frame, resolve_ffmpeg, scaled_output, segment_fault,
-    segment_fault_for, segment_name, unique_session_name, utc_session_id, wall_from_offset,
-    write_manifest, write_published_marker, Delivery, EncodeSettings, FolderRole, Fps, PowerFlags,
+    bytes_needed_to_finish, bytes_needed_to_reencode, command, concat_args,
+    concat_attempts, concat_pad_script_args, concat_script, decide_recovery, deliver_recording,
+    displays_changed, duration_is_acceptable, duration_probe_args, encode_segment_args,
+    estimate_8h_bytes, estimate_bytes, explicit_resume, fallback_folders, ffmpeg_error_summary,
+    handles_changed, keep_waiting_for_encoder, merge_notices, pace_is_behind, stable_long_enough,
+    included_inputs, join_batches, join_plan, layout_monitors, list_segment_names,
+    mp4_duration_secs, mp4_looks_finalized, normalize_segment_args, pad_filter_graph,
+    parse_media_duration, parse_segment_index, quit_should_join, read_manifest,
+    read_published_marker, recording_file, reencode_scale_args, refresh_needed, remove_session_dir,
+    render_frame, resolve_ffmpeg, scaled_output, segment_fault, segment_fault_timed, segment_name,
+    should_auto_join, unique_session_name, utc_session_id, wall_from_offset, write_manifest,
+    write_published_marker, Delivery, EncodeSettings, FolderRole, Fps, OsPower, PowerFlags,
     FramePixels, JoinPlan, JoinedFile, Layout, Manifest, MonitorRecord, OutputLimits,
-    RecoveryAction, RecoveryInput, SegmentFault, SegmentNote, SegmentReadability, StdPlacement,
-    JOINED_FILE_NAME, JOIN_BATCH, PLACEHOLDER_EDGE, SEGMENT_DURATION,
+    RecoveryAction, RecoveryInput, ResumeChoice, SegmentFault, SegmentNote, SegmentReadability,
+    StdPlacement, JOINED_FILE_NAME, JOIN_BATCH, PLACEHOLDER_EDGE, SEGMENT_DURATION,
 };
 use std::fs::{self, File};
 use std::io::Write;
@@ -37,7 +38,13 @@ use tauri::AppHandle;
 
 enum Outcome {
     Placed(Delivery),
+    Partial {
+        delivery: Delivery,
+        rejected: Vec<String>,
+        session: PathBuf,
+    },
     Empty,
+    StoppedEarly,
     Failed {
         message: String,
         leftover: Option<PathBuf>,
@@ -80,6 +87,7 @@ struct Active {
     power: PowerFlags,
     disk_held: bool,
     system_held: bool,
+    last_note: Option<Instant>,
     pending_since: Option<Instant>,
     frames_sent: u32,
     single_fail: u32,
@@ -119,7 +127,7 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
         }
     };
     log(&format!("encoder {}", ffmpeg.display()));
-    let mut deferred = recover_all(app, &ffmpeg, &rx);
+    let mut deferred = recover_all(app, &ffmpeg, &rx, false);
 
     let mut active: Option<Active> = None;
 
@@ -183,14 +191,20 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
                 }
             }
             Some(Command::Resume) => {
-                let blocked = active.as_ref().is_some_and(|session| {
-                    if session.disk_held && !disk_is_low(&session.dir, session.bytes_per_frame) {
-                        return false;
-                    }
-                    session.power.held() || session.disk_held
+                let decision = active.as_ref().map(|session| {
+                    let disk_low = disk_is_low(&session.dir, session.bytes_per_frame);
+                    explicit_resume(
+                        session.power,
+                        OsPower::Unknown,
+                        session.disk_held,
+                        disk_low,
+                    )
                 });
-                if blocked {
-                    let disk = active.as_ref().is_some_and(|session| session.disk_held);
+                let resume_error = if let Some(ResumeChoice::StayPaused { power, disk }) = decision {
+                    if let Some(session) = active.as_mut() {
+                        session.power = power;
+                        session.system_held = power.held();
+                    }
                     post(
                         app,
                         Note::Info {
@@ -202,10 +216,12 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
                             },
                         },
                     );
-                }
-                let resume_error = if blocked {
                     None
                 } else if let Some(session) = active.as_mut() {
+                    if let Some(ResumeChoice::Resume { power }) = decision {
+                        session.power = power;
+                        session.system_held = power.held();
+                    }
                     session.disk_held = false;
                     session.user_paused = false;
                     session.paused = false;
@@ -262,7 +278,7 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
             }
             Some(Command::Recover) if active.is_none() => {
                 post(app, Note::Phase(Phase::Saving));
-                deferred = recover_all(app, &ffmpeg, &rx);
+                deferred = recover_all(app, &ffmpeg, &rx, true);
             }
             Some(Command::Exclusions(ids)) => {
                 if let Some(session) = active.as_mut() {
@@ -291,7 +307,9 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
                     let pattern = session.filename_pattern.clone();
                     let computer = session.computer.clone();
                     drop(session);
-                    finish_and_report(app, &ffmpeg, &dir, &save_dir, &pattern, &computer, "");
+                    if quit_should_join(crate::exit_requests()) {
+                        finish_and_report(app, &ffmpeg, &dir, &save_dir, &pattern, &computer, "");
+                    }
                 }
                 post(app, Note::Exit);
                 break;
@@ -441,6 +459,26 @@ fn finish_and_report(
 ) {
     match finish_directory(ffmpeg, dir, save_dir, pattern, computer) {
         Outcome::Placed(delivery) => announce(app, delivery, save_dir, prefix),
+        Outcome::Partial {
+            delivery,
+            rejected,
+            session,
+        } => {
+            let note = crate::i18n::fill(
+                "join.leftOut",
+                &[
+                    ("names", &rejected.join(", ")),
+                    ("path", &session.display().to_string()),
+                ],
+            );
+            let prefix = if prefix.is_empty() {
+                note
+            } else {
+                format!("{prefix}\n\n{note}")
+            };
+            announce(app, delivery, save_dir, &prefix);
+        }
+        Outcome::StoppedEarly => {}
         Outcome::Empty => {
             let body = if prefix.is_empty() {
                 crate::i18n::t("dialog.nothing.body")
@@ -529,7 +567,12 @@ fn announce(app: &AppHandle, delivery: Delivery, chosen: &Path, prefix: &str) {
     );
 }
 
-fn recover_all(app: &AppHandle, ffmpeg: &Path, rx: &Receiver<Command>) -> Option<Command> {
+fn recover_all(
+    app: &AppHandle,
+    ffmpeg: &Path,
+    rx: &Receiver<Command>,
+    manual: bool,
+) -> Option<Command> {
     let root = paths::sessions_dir();
     let Ok(entries) = fs::read_dir(&root) else {
         return None;
@@ -538,6 +581,12 @@ fn recover_all(app: &AppHandle, ffmpeg: &Path, rx: &Receiver<Command>) -> Option
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.path())
         .filter(|path| path.is_dir())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| !name.starts_with("kept-"))
+                .unwrap_or(false)
+        })
         .collect();
     dirs.sort();
     if dirs.is_empty() {
@@ -548,6 +597,12 @@ fn recover_all(app: &AppHandle, ffmpeg: &Path, rx: &Receiver<Command>) -> Option
     let mut leftover = Vec::new();
     let mut deferred = None;
     for dir in dirs {
+        if !should_auto_join(dir.join("auto-join.txt").is_file(), manual) {
+            continue;
+        }
+        if manual {
+            let _ = fs::remove_file(dir.join("auto-join.txt"));
+        }
         if deferred.is_none() {
             if let Ok(cmd) = rx.try_recv() {
                 deferred = Some(cmd);
@@ -561,8 +616,23 @@ fn recover_all(app: &AppHandle, ffmpeg: &Path, rx: &Receiver<Command>) -> Option
         let (save_dir, pattern, computer) = current_target();
         match finish_directory(ffmpeg, &dir, &save_dir, &pattern, &computer) {
             Outcome::Placed(delivery) => saved.push(delivery.path.display().to_string()),
-            Outcome::Empty => {}
-            Outcome::Failed { .. } => leftover.push(dir.display().to_string()),
+            Outcome::Partial {
+                delivery,
+                rejected,
+                session,
+            } => {
+                saved.push(delivery.path.display().to_string());
+                leftover.push(format!(
+                    "{} ({})",
+                    session.display(),
+                    rejected.join(", ")
+                ));
+            }
+            Outcome::Empty | Outcome::StoppedEarly => {}
+            Outcome::Failed { .. } => {
+                let _ = fs::write(dir.join("auto-join.txt"), b"1");
+                leftover.push(dir.display().to_string());
+            }
         }
     }
     let report = merge_notices(&saved, &leftover);
@@ -606,8 +676,14 @@ fn finish_directory(
         .iter()
         .map(|name| SegmentReadability {
             name: name.clone(),
-            readable: segment_fault_for(&dir.join(name), open_ms.get(name).copied().unwrap_or(0))
-                .is_none(),
+            readable: {
+                let path = dir.join(name);
+                let (open_ms, opened_unix_ms) = open_ms
+                    .get(name)
+                    .copied()
+                    .unwrap_or((0, 0));
+                segment_fault_timed(&path, open_ms, opened_unix_ms, file_mtime_ms(&path)).is_none()
+            },
         })
         .collect();
     let readable: Vec<String> = segments
@@ -638,6 +714,10 @@ fn finish_directory(
                 Outcome::Empty
             }
         }
+        RecoveryAction::ReconcilePublished => {
+            reconcile_published(dir);
+            Outcome::Empty
+        }
         RecoveryAction::PublishJoined => {
             if joined_duration_ok(ffmpeg, dir, &readable) {
                 publish(dir, save_dir, pattern, computer, &readable)
@@ -661,9 +741,27 @@ fn finish_directory(
                 "join.failed",
                 &[("detail", &crate::i18n::t("join.none"))],
             );
+            if crate::exit_requests() >= 2 {
+                return Outcome::StoppedEarly;
+            }
             for attempt in concat_attempts(&names) {
                 match concat_segments(ffmpeg, dir, &attempt) {
-                    Ok(()) => return publish(dir, save_dir, pattern, computer, &attempt),
+                    Ok(report) => {
+                        let outcome = publish(dir, save_dir, pattern, computer, &report.included);
+                        if report.rejected.is_empty() {
+                            return outcome;
+                        }
+                        let _ = fs::write(dir.join("auto-join.txt"), b"1");
+                        return match outcome {
+                            Outcome::Placed(delivery) => Outcome::Partial {
+                                delivery,
+                                rejected: report.rejected,
+                                session: dir.to_path_buf(),
+                            },
+                            other => other,
+                        };
+                    }
+                    Err(err) if err == RUSHED => return Outcome::StoppedEarly,
                     Err(err) => last_error = err,
                 }
             }
@@ -678,7 +776,14 @@ fn finish_directory(
     }
 }
 
-fn concat_segments(ffmpeg: &Path, dir: &Path, names: &[String]) -> Result<(), String> {
+const RUSHED: &str = "fast-exit";
+
+struct JoinReport {
+    included: Vec<String>,
+    rejected: Vec<String>,
+}
+
+fn concat_segments(ffmpeg: &Path, dir: &Path, names: &[String]) -> Result<JoinReport, String> {
     let joined = dir.join(JOINED_FILE_NAME);
     let segment_bytes: u64 = names.iter().filter_map(|name| fs::metadata(dir.join(name)).ok()).map(|meta| meta.len()).sum();
     let needed = bytes_needed_to_finish(segment_bytes);
@@ -686,15 +791,14 @@ fn concat_segments(ffmpeg: &Path, dir: &Path, names: &[String]) -> Result<(), St
         return Err(message);
     }
     let _ = fs::remove_file(&joined);
+    let mut rejected = Vec::new();
     let mut usable = Vec::new();
     for name in names {
         let path = dir.join(name);
         if let Some(fault) = segment_fault(&path) {
             log(&format!("keeping {name}: {}", fault_label(fault)));
-            return Err(crate::i18n::fill(
-                "join.failed",
-                &[("detail", &crate::i18n::t("join.none"))],
-            ));
+            rejected.push(name.clone());
+            continue;
         }
         usable.push(name.clone());
     }
@@ -715,9 +819,16 @@ fn concat_segments(ffmpeg: &Path, dir: &Path, names: &[String]) -> Result<(), St
     if matches!(join_plan(&dims), JoinPlan::Copy) {
             match copy_concat(ffmpeg, dir, &usable, &joined) {
             Ok(()) => {
-                return accept_join(ffmpeg, &joined, &durations);
+                accept_join(ffmpeg, &joined, &durations)?;
+                return Ok(JoinReport {
+                    included: usable,
+                    rejected,
+                });
             }
             Err(err) => errors.push(err),
+        }
+        if crate::exit_requests() >= 2 {
+            return Err(RUSHED.to_string());
         }
         let (width, height) = dims.first().copied().unwrap_or((2, 2));
         let paths: Vec<PathBuf> = usable.iter().map(|name| dir.join(name)).collect();
@@ -725,28 +836,78 @@ fn concat_segments(ffmpeg: &Path, dir: &Path, names: &[String]) -> Result<(), St
             return Err(message);
         }
         match reencode_then_copy(ffmpeg, dir, &paths, &joined, width, height, &settings) {
-            Ok(()) => return accept_join(ffmpeg, &joined, &durations),
+            Ok(included) => {
+                let dropped: Vec<String> = usable
+                    .iter()
+                    .filter(|name| !included.iter().any(|kept| kept == *name))
+                    .cloned()
+                    .collect();
+                rejected.extend(dropped);
+                let kept_durations: Vec<f64> = included
+                    .iter()
+                    .filter_map(|name| media_duration(ffmpeg, &dir.join(name)))
+                    .collect();
+                accept_join(ffmpeg, &joined, &kept_durations)?;
+                return Ok(JoinReport {
+                    included,
+                    rejected,
+                });
+            }
             Err(err) => errors.push(err),
         }
     }
     if let JoinPlan::Pad { width, height } = join_plan(&dims) {
+        if crate::exit_requests() >= 2 {
+            return Err(RUSHED.to_string());
+        }
         log(&format!("joining {} segments onto a {width}x{height} canvas", usable.len()));
         let paths: Vec<PathBuf> = usable.iter().map(|name| dir.join(name)).collect();
         if let Some(message) = refuse_if_disk_low(dir, bytes_needed_to_reencode(segment_bytes)) {
             return Err(message);
         }
         match pad_concat(ffmpeg, dir, &paths, &joined, width, height, &settings) {
-            Ok(()) => return accept_join(ffmpeg, &joined, &durations),
+            Ok(()) => {
+                accept_join(ffmpeg, &joined, &durations)?;
+                return Ok(JoinReport {
+                    included: usable,
+                    rejected,
+                });
+            }
             Err(err) => errors.push(err),
+        }
+        if crate::exit_requests() >= 2 {
+            return Err(RUSHED.to_string());
         }
         log("full graph failed; joining in batches");
         match batch_concat(ffmpeg, dir, &paths, &joined, width, height, &settings) {
-            Ok(()) => return accept_join(ffmpeg, &joined, &durations),
+            Ok(()) => {
+                accept_join(ffmpeg, &joined, &durations)?;
+                return Ok(JoinReport {
+                    included: usable,
+                    rejected,
+                });
+            }
             Err(err) => errors.push(err),
         }
         log("batch join failed; re-encoding each piece");
         match normalize_concat(ffmpeg, dir, &paths, &joined, width, height, &settings) {
-            Ok(()) => return accept_join(ffmpeg, &joined, &durations),
+            Ok(included) => {
+                let dropped: Vec<String> = usable
+                    .iter()
+                    .filter(|name| !included.iter().any(|kept| kept == *name))
+                    .cloned()
+                    .collect();
+                rejected.extend(dropped);
+                let kept_durations: Vec<f64> = included
+                    .iter()
+                    .filter_map(|name| media_duration(ffmpeg, &dir.join(name)))
+                    .collect();
+                accept_join(ffmpeg, &joined, &kept_durations)?;
+                return Ok(JoinReport {
+                    included,
+                    rejected,
+                });
+            }
             Err(err) => errors.push(err),
         }
     }
@@ -871,9 +1032,13 @@ fn reencode_then_copy(
     width: u32,
     height: u32,
     settings: &EncodeSettings,
-) -> Result<(), String> {
-    let mut names = Vec::new();
+) -> Result<Vec<String>, String> {
+    let mut encoded = Vec::new();
+    let mut included = Vec::new();
     for (index, input) in inputs.iter().enumerate() {
+        if crate::exit_requests() >= 2 {
+            return Err(RUSHED.to_string());
+        }
         let name = format!("same-{index:04}.mp4");
         let output = dir.join(&name);
         let _ = fs::remove_file(&output);
@@ -881,28 +1046,26 @@ fn reencode_then_copy(
             ffmpeg,
             &reencode_scale_args(input, &output, width, height, settings),
         ) {
-            Ok(()) if mp4_looks_finalized(&output) => names.push(name),
-            _ => {
-                return Err(crate::i18n::fill(
-                    "join.failed",
-                    &[(
-                        "detail",
-                        &crate::i18n::fill(
-                            "join.reencode",
-                            &[("name", &input.display().to_string())],
-                        ),
-                    )],
-                ));
+            Ok(()) if mp4_looks_finalized(&output) => {
+                encoded.push(name);
+                if let Some(source) = input.file_name() {
+                    included.push(source.to_string_lossy().into_owned());
+                }
             }
+            _ => log(&format!(
+                "keeping a piece that did not re-encode: {}",
+                input.display()
+            )),
         }
     }
-    if names.is_empty() {
+    if encoded.is_empty() {
         return Err(crate::i18n::fill(
             "join.failed",
             &[("detail", &crate::i18n::t("join.none"))],
         ));
     }
-    copy_concat(ffmpeg, dir, &names, joined)
+    copy_concat(ffmpeg, dir, &encoded, joined)?;
+    Ok(included)
 }
 
 fn normalize_concat(
@@ -913,9 +1076,13 @@ fn normalize_concat(
     width: u32,
     height: u32,
     settings: &EncodeSettings,
-) -> Result<(), String> {
-    let mut names = Vec::new();
+) -> Result<Vec<String>, String> {
+    let mut encoded = Vec::new();
+    let mut included = Vec::new();
     for (index, input) in inputs.iter().enumerate() {
+        if crate::exit_requests() >= 2 {
+            return Err(RUSHED.to_string());
+        }
         let name = format!("norm-{index:04}.mp4");
         let output = dir.join(&name);
         let _ = fs::remove_file(&output);
@@ -923,28 +1090,26 @@ fn normalize_concat(
             ffmpeg,
             &normalize_segment_args(input, &output, width, height, settings),
         ) {
-            Ok(()) if mp4_looks_finalized(&output) => names.push(name),
-            Ok(()) | Err(_) => {
-                return Err(crate::i18n::fill(
-                    "join.failed",
-                    &[(
-                        "detail",
-                        &crate::i18n::fill(
-                            "join.reencode",
-                            &[("name", &input.display().to_string())],
-                        ),
-                    )],
-                ));
+            Ok(()) if mp4_looks_finalized(&output) => {
+                encoded.push(name);
+                if let Some(source) = input.file_name() {
+                    included.push(source.to_string_lossy().into_owned());
+                }
             }
+            Ok(()) | Err(_) => log(&format!(
+                "keeping a piece that did not normalize: {}",
+                input.display()
+            )),
         }
     }
-    if names.is_empty() {
+    if encoded.is_empty() {
         return Err(crate::i18n::fill(
             "join.failed",
             &[("detail", &crate::i18n::t("join.none"))],
         ));
     }
-    copy_concat(ffmpeg, dir, &names, joined)
+    copy_concat(ffmpeg, dir, &encoded, joined)?;
+    Ok(included)
 }
 
 fn media_duration(ffmpeg: &Path, path: &Path) -> Option<f64> {
@@ -1021,7 +1186,7 @@ fn publish(
         &folders,
         |folder| {
             recording_file(folder, pattern, when, computer, |path| path.exists())
-                .map_err(|err| err.message)
+                .map_err(|err| crate::i18n::t(err.code))
         },
         &mut io,
     ) {
@@ -1242,6 +1407,7 @@ impl Active {
             power: crate::displays::power_flags(),
             disk_held: false,
             system_held: false,
+            last_note: None,
             pending_since: None,
             frames_sent: 0,
             single_fail: 0,
@@ -1307,6 +1473,7 @@ impl Active {
                 format!("{}\n\n{err}", crate::i18n::t("encoder.start"))
             })?;
         crate::instance::track_child(child.id());
+        self.upsert_note(&name, 0, unix_ms());
         self.segment = Some(SegmentProc {
             child,
             name,
@@ -1590,7 +1757,46 @@ impl Active {
         stdin
             .flush()
             .map_err(|err| format!("encoder stopped: {err}"))?;
+        self.touch_open_note();
         Ok(())
+    }
+
+    fn upsert_note(&mut self, name: &str, open_ms: u64, opened_unix_ms: u64) {
+        if let Some(note) = self.manifest.segments.iter_mut().find(|note| note.name == name) {
+            if open_ms > 0 {
+                note.open_ms = open_ms;
+            }
+            if note.opened_unix_ms == 0 && opened_unix_ms > 0 {
+                note.opened_unix_ms = opened_unix_ms;
+            }
+        } else {
+            self.manifest.segments.push(SegmentNote {
+                name: name.to_string(),
+                canvas_width: self.layout.canvas_width,
+                canvas_height: self.layout.canvas_height,
+                output_width: self.layout.output_width,
+                output_height: self.layout.output_height,
+                open_ms,
+                opened_unix_ms,
+            });
+        }
+        let _ = write_manifest(&self.dir.join("manifest.json"), &self.manifest);
+    }
+
+    fn touch_open_note(&mut self) {
+        if self
+            .last_note
+            .is_some_and(|noted| noted.elapsed() < Duration::from_secs(2))
+        {
+            return;
+        }
+        let Some(segment) = &self.segment else {
+            return;
+        };
+        let open_ms = u64::try_from(segment.started.elapsed().as_millis()).unwrap_or(0);
+        let name = segment.name.clone();
+        self.last_note = Some(Instant::now());
+        self.upsert_note(&name, open_ms, 0);
     }
 
     fn close_segment(&mut self) -> Result<(), String> {
@@ -1635,15 +1841,11 @@ impl Active {
         };
         crate::instance::forget_child(encoder_pid);
         if status.success() && mp4_looks_finalized(&segment.path) {
-            self.manifest.segments.push(SegmentNote {
-                name: segment.name.clone(),
-                canvas_width: self.layout.canvas_width,
-                canvas_height: self.layout.canvas_height,
-                output_width: self.layout.output_width,
-                output_height: self.layout.output_height,
-                open_ms,
-            });
-            self.manifest.completed_segments.push(segment.name);
+            let name = segment.name.clone();
+            self.upsert_note(&name, open_ms, 0);
+            if !self.manifest.completed_segments.iter().any(|item| item == &name) {
+                self.manifest.completed_segments.push(name);
+            }
             let _ = write_manifest(&self.dir.join("manifest.json"), &self.manifest);
             Ok(())
         } else {
@@ -1698,19 +1900,67 @@ fn refuse_if_disk_low(dir: &Path, needed: u64) -> Option<String> {
     }
 }
 
-fn open_ms_by_name(dir: &Path) -> std::collections::HashMap<String, u64> {
+fn open_ms_by_name(dir: &Path) -> std::collections::HashMap<String, (u64, u64)> {
     read_manifest(&dir.join("manifest.json"))
         .map(|manifest| {
             manifest
                 .segments
                 .into_iter()
-                .map(|note| (note.name, note.open_ms))
+                .map(|note| (note.name, (note.open_ms, note.opened_unix_ms)))
                 .collect()
         })
         .unwrap_or_default()
 }
 
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(0))
+        .unwrap_or(0)
+}
+
+fn file_mtime_ms(path: &Path) -> u64 {
+    fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(0))
+        .unwrap_or(0)
+}
+
+fn reconcile_published(dir: &Path) {
+    let listed = fs::read_to_string(dir.join("published-names.txt")).unwrap_or_default();
+    let published: Vec<String> = listed
+        .lines()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect();
+    if !published.is_empty() {
+        release_published_segments(dir, &published);
+    }
+    let leftovers = segment_names(dir);
+    if leftovers.is_empty() {
+        let _ = remove_session_dir(dir);
+        return;
+    }
+    if let Some(parent) = dir.parent() {
+        let kept = parent.join(format!(
+            "kept-{}",
+            dir.file_name().and_then(|name| name.to_str()).unwrap_or("session")
+        ));
+        let _ = fs::create_dir_all(&kept);
+        for name in leftovers {
+            let _ = fs::rename(dir.join(&name), kept.join(&name));
+        }
+    }
+    if segment_names(dir).is_empty() {
+        let _ = remove_session_dir(dir);
+    }
+}
+
 fn release_published_segments(dir: &Path, included: &[String]) {
+    let _ = fs::write(dir.join("published-names.txt"), included.join("\n"));
     for name in included {
         if parse_segment_index(name).is_none() {
             continue;

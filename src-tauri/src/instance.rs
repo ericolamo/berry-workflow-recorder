@@ -12,7 +12,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-static CHILDREN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static CHILDREN: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
 
 pub struct InstanceLock {
     _file: File,
@@ -49,22 +49,26 @@ pub fn track_child(pid: u32) {
     if pid == 0 {
         return;
     }
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(0))
+        .unwrap_or(0);
     let mut kids = CHILDREN.lock().unwrap_or_else(|poison| poison.into_inner());
-    if !kids.contains(&pid) {
-        kids.push(pid);
+    if !kids.iter().any(|(item, _)| *item == pid) {
+        kids.push((pid, started));
     }
-    remember_pid(pid);
+    rewrite_recorded(&kids);
 }
 
 pub fn forget_child(pid: u32) {
     let mut kids = CHILDREN.lock().unwrap_or_else(|poison| poison.into_inner());
-    kids.retain(|item| *item != pid);
+    kids.retain(|(item, _)| *item != pid);
     rewrite_recorded(&kids);
 }
 
 pub fn kill_tracked() {
     let kids = CHILDREN.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
-    for pid in kids {
+    for (pid, _) in kids {
         terminate(pid);
         forget_child(pid);
     }
@@ -114,28 +118,11 @@ fn read_pid(dir: &Path) -> Option<u32> {
     }
 }
 
-fn remember_pid(pid: u32) {
-    let dir = crate::paths::data_dir();
-    let path = dir.join("encoder.pids");
-    let started = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis())
-        .unwrap_or(0);
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .ok();
-    if let Some(file) = file.as_mut() {
-        let _ = writeln!(file, "{pid} {started}");
-    }
-}
-
-fn rewrite_recorded(pids: &[u32]) {
+fn rewrite_recorded(pids: &[(u32, u64)]) {
     let path = crate::paths::data_dir().join("encoder.pids");
     let body = pids
         .iter()
-        .map(|pid| pid.to_string())
+        .map(|(pid, started)| format!("{pid} {started}"))
         .collect::<Vec<_>>()
         .join("\n");
     let _ = fs::write(path, body);

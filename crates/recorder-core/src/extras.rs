@@ -125,6 +125,56 @@ pub struct PowerFlags {
     pub sleeping: bool,
 }
 
+/// What the operating system says right now. `Unknown` means this process
+/// cannot see lock or sleep, so an explicit Resume may clear a stale hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OsPower {
+    Unknown,
+    Known(PowerFlags),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeChoice {
+    /// Start capturing again. `power` is the hold to keep (cleared when stale).
+    Resume { power: PowerFlags },
+    StayPaused { power: PowerFlags, disk: bool },
+}
+
+/// Disk space coming back must not start capture while the screen is locked
+/// or the machine is asleep. Only an explicit Resume consults this.
+pub fn explicit_resume(
+    stored: PowerFlags,
+    observed: OsPower,
+    disk_held: bool,
+    disk_low: bool,
+) -> ResumeChoice {
+    let power = match observed {
+        OsPower::Known(live) => live,
+        OsPower::Unknown => PowerFlags::default(),
+    };
+    let _ = stored;
+    if power.held() {
+        return ResumeChoice::StayPaused { power, disk: false };
+    }
+    if disk_held && disk_low {
+        return ResumeChoice::StayPaused {
+            power,
+            disk: true,
+        };
+    }
+    ResumeChoice::Resume { power }
+}
+
+/// A background check, such as disk space returning, never clears a lock.
+pub fn automatic_resume(power: PowerFlags, disk_held: bool, disk_low: bool) -> bool {
+    !power.held() && !(disk_held && disk_low)
+}
+
+/// The first quit joins. A second request leaves the pieces for the next launch.
+pub fn quit_should_join(exit_requests: u32) -> bool {
+    exit_requests < 2
+}
+
 impl PowerFlags {
     pub fn held(self) -> bool {
         self.locked || self.sleeping
@@ -321,6 +371,29 @@ mod tests {
         assert!(still_asleep.sleeping && !still_asleep.locked);
         assert!(!still_locked.apply(PowerEvent::Unlock).held());
         assert!(!still_asleep.apply(PowerEvent::Resume).held());
+        let locked = PowerFlags {
+            locked: true,
+            sleeping: false,
+        };
+        assert!(matches!(
+            explicit_resume(locked, OsPower::Known(locked), true, false),
+            ResumeChoice::StayPaused { disk: false, .. }
+        ));
+        assert!(!automatic_resume(locked, true, false));
+        assert!(matches!(
+            explicit_resume(locked, OsPower::Known(PowerFlags::default()), true, false),
+            ResumeChoice::Resume { .. }
+        ));
+        assert!(matches!(
+            explicit_resume(locked, OsPower::Unknown, false, false),
+            ResumeChoice::Resume { .. }
+        ));
+        assert!(matches!(
+            explicit_resume(PowerFlags::default(), OsPower::Unknown, true, true),
+            ResumeChoice::StayPaused { disk: true, .. }
+        ));
+        assert!(quit_should_join(1));
+        assert!(!quit_should_join(2));
         assert!(!stable_long_enough(Duration::from_millis(1999)));
         assert!(stable_long_enough(Duration::from_secs(2)));
     }

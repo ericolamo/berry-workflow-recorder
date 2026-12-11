@@ -18,11 +18,12 @@ mod spawn;
 
 pub use composite::{render_frame, CompositeError, FramePixels};
 pub use extras::{
-    apply_power, border_dip, bytes_needed_to_finish, bytes_needed_to_reencode, cloud_sync_hint,
-    counts_as_save_failure, icloud_desktop_and_documents, is_app_translocated,
-    keep_waiting_for_encoder, manifest_body_ok, may_terminate_recorded, merge_notices,
-    pace_is_behind, prefix_long_path, should_quarantine,
-    stable_long_enough, tray_icon, HoldState, PowerEvent, PowerFlags, RecoveryReport, TrayIcon,
+    apply_power, automatic_resume, border_dip, bytes_needed_to_finish, bytes_needed_to_reencode,
+    cloud_sync_hint, counts_as_save_failure, explicit_resume, icloud_desktop_and_documents,
+    is_app_translocated, keep_waiting_for_encoder, manifest_body_ok, may_terminate_recorded,
+    merge_notices, pace_is_behind, prefix_long_path, quit_should_join, should_quarantine,
+    stable_long_enough, tray_icon, HoldState, OsPower, PowerEvent, PowerFlags, RecoveryReport,
+    ResumeChoice, TrayIcon,
     BORDER_SLOT_COUNT,
 };
 pub use ffmpeg::{
@@ -55,9 +56,10 @@ pub use place::{
 };
 pub use session::{
     concat_attempts, concat_script, copy_file_durable, decide_recovery, duration_matches_open,
-    join_attempts, list_segment_names, mp4_duration_secs, mp4_looks_finalized, parse_segment_index,
-    read_manifest, read_published_marker, remove_session_dir, segment_fault, segment_fault_for,
-    segment_name, segments_not_published, write_manifest, write_published_marker,
+    elapsed_open_ms, join_attempts, list_segment_names, mp4_duration_secs, mp4_looks_finalized,
+    parse_segment_index, read_manifest, read_published_marker, remove_session_dir, segment_fault,
+    segment_fault_for, segment_fault_timed, segment_name, segments_not_published, should_auto_join,
+    write_manifest, write_published_marker,
     JoinedFile, Manifest, MonitorRecord, RecoveryAction, RecoveryInput, SegmentFault, SegmentNote,
     SegmentReadability, SessionError, JOINED_FILE_NAME, PUBLISHED_MARKER,
 };

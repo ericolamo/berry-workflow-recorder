@@ -23,10 +23,14 @@ mod ui;
 mod update;
 
 use model::Command;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 
-static SHUTDOWN_HITS: AtomicU32 = AtomicU32::new(0);
+static EXIT_REQUESTS: AtomicU32 = AtomicU32::new(0);
+
+pub fn exit_requests() -> u32 {
+    EXIT_REQUESTS.load(Ordering::SeqCst)
+}
 use std::time::Duration;
 use tauri::{Manager, RunEvent, WindowEvent};
 
@@ -137,7 +141,8 @@ pub fn run() {
                     return;
                 }
                 api.prevent_exit();
-                if SHUTDOWN_HITS.swap(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                let requests = EXIT_REQUESTS.fetch_add(1, Ordering::SeqCst) + 1;
+                if requests == 1 {
                     if let Some(state) = app.try_state::<ui::Shared>() {
                         if let Ok(tx) = state.commands.lock() {
                             let _ = tx.send(Command::Quit);

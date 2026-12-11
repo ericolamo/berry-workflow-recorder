@@ -142,6 +142,7 @@
   "join.batch": "Nothing to batch.",
   "join.checkout": "The previous file did not check out.",
   "join.kept": "The pieces are still in {path} and this app will try again the next time you open it.",
+  "join.leftOut": "Left out: {names}. Those pieces were kept in {path}.",
   "dialog.nothing.body": "No frames were saved.",
   "dialog.nameFail": "Could not name the recording ({message}). The joined file is still in {path}.",
   "dialog.diskLow": "Recording paused because the disk is almost full. Free some space, then press Resume.",

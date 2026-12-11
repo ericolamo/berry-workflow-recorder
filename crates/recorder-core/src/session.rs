@@ -44,6 +44,9 @@ pub struct SegmentNote {
     /// Milliseconds the encoder was open. Older notes leave this at 0.
     #[serde(default)]
     pub open_ms: u64,
+    /// Unix millis when this segment's encoder was started. Older notes leave 0.
+    #[serde(default)]
+    pub opened_unix_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,18 +182,23 @@ pub struct RecoveryInput {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecoveryAction {
-    /// The folder can be removed. Either nothing was recorded, or the Desktop
-    /// file is already in place.
+    /// The folder can be removed. Nothing recordable is left in it.
     DiscardSession,
     /// `joined.mp4` is playable. Copy it to the Desktop, then remove the folder.
     PublishJoined,
     /// Concatenate these segment names, in order, then publish.
     Concat(Vec<String>),
+    /// The desktop file is already saved. Drop segments that were in it and
+    /// set leftover scraps aside without another failure dialog.
+    ReconcilePublished,
 }
 
 pub fn decide_recovery(input: &RecoveryInput) -> RecoveryAction {
     if input.published_dest_exists == Some(true) {
-        return RecoveryAction::DiscardSession;
+        if input.segments.is_empty() {
+            return RecoveryAction::DiscardSession;
+        }
+        return RecoveryAction::ReconcilePublished;
     }
     if input.joined.present && input.joined.readable {
         return RecoveryAction::PublishJoined;
@@ -238,10 +246,31 @@ pub fn segment_fault(path: &Path) -> Option<SegmentFault> {
 /// `open_ms` is how long the encoder was running. A structurally valid file
 /// whose container is much shorter than that was cut off and is not usable.
 pub fn segment_fault_for(path: &Path, open_ms: u64) -> Option<SegmentFault> {
+    segment_fault_timed(path, open_ms, 0, 0)
+}
+
+/// How long the segment was open. A hard kill leaves `open_ms` at 0; the
+/// file's modification time minus `opened_unix_ms` is the fallback.
+pub fn elapsed_open_ms(open_ms: u64, opened_unix_ms: u64, file_mtime_unix_ms: u64) -> u64 {
+    if open_ms > 0 {
+        return open_ms;
+    }
+    if opened_unix_ms > 0 && file_mtime_unix_ms > opened_unix_ms {
+        return file_mtime_unix_ms - opened_unix_ms;
+    }
+    0
+}
+
+pub fn segment_fault_timed(
+    path: &Path,
+    open_ms: u64,
+    opened_unix_ms: u64,
+    file_mtime_unix_ms: u64,
+) -> Option<SegmentFault> {
     if let Some(fault) = segment_fault(path) {
         return Some(fault);
     }
-    let open_secs = open_ms as f64 / 1000.0;
+    let open_secs = elapsed_open_ms(open_ms, opened_unix_ms, file_mtime_unix_ms) as f64 / 1000.0;
     if open_secs <= 1.0 {
         return None;
     }
@@ -251,6 +280,11 @@ pub fn segment_fault_for(path: &Path, open_ms: u64) -> Option<SegmentFault> {
     } else {
         Some(SegmentFault::Unfinished)
     }
+}
+
+/// Startup should not repeat a join that already failed. A manual retry may.
+pub fn should_auto_join(already_attempted: bool, manual: bool) -> bool {
+    manual || !already_attempted
 }
 
 /// A playable MP4 has an `ftyp` header and a `moov` or `moof` box.
@@ -785,6 +819,15 @@ mod tests {
         assert!(duration_matches_open(20.0, 19.0));
         assert!(!duration_matches_open(20.0, 10.0));
         assert!(!duration_matches_open(20.0, 0.0));
+        assert_eq!(elapsed_open_ms(5_000, 1_000, 9_000), 5_000);
+        assert_eq!(elapsed_open_ms(0, 1_000, 21_000), 20_000);
+        assert!(!duration_matches_open(
+            elapsed_open_ms(0, 1_000, 21_000) as f64 / 1000.0,
+            5.0
+        ));
+        assert!(should_auto_join(false, false));
+        assert!(!should_auto_join(true, false));
+        assert!(should_auto_join(true, true));
     }
 
     #[test]
@@ -810,7 +853,19 @@ mod tests {
             },
             segments: vec![seg("seg-0001.mp4", true)],
         };
-        assert_eq!(decide_recovery(&already), RecoveryAction::DiscardSession);
+        assert_eq!(
+            decide_recovery(&already),
+            RecoveryAction::ReconcilePublished
+        );
+        let already_clean = RecoveryInput {
+            published_dest_exists: Some(true),
+            joined: JoinedFile {
+                present: false,
+                readable: false,
+            },
+            segments: vec![],
+        };
+        assert_eq!(decide_recovery(&already_clean), RecoveryAction::DiscardSession);
 
         let joined = RecoveryInput {
             published_dest_exists: None,

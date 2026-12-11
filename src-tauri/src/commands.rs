@@ -115,7 +115,7 @@ pub fn snapshot() -> Snapshot {
             .as_ref()
             .map(|stem| format!("{stem}.mp4"))
             .unwrap_or_default(),
-        filename_error: name.err().map(|err| err.message),
+        filename_error: name.err().map(|err| pattern_text(&err)),
         save_folder_display: folder.display().to_string(),
         delete_enabled: settings.delete_policy == recorder_core::DeletePolicy::Ask
             && store::latest().is_some(),
