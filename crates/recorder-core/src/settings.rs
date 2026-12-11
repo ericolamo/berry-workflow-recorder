@@ -177,6 +177,7 @@ impl Settings {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PatternError {
+    pub code: &'static str,
     pub message: String,
 }
 
@@ -227,10 +228,10 @@ pub fn estimate_8h_bytes(fps: Fps, resolution: Resolution, canvas_w: u32, canvas
 
 pub fn validate_pattern(pattern: &str) -> Result<(), PatternError> {
     if pattern.trim().is_empty() {
-        return Err(err("Enter a file name pattern."));
+        return Err(err("pattern.empty", "Enter a file name pattern."));
     }
     if pattern.len() > 80 {
-        return Err(err("Use a shorter file name pattern."));
+        return Err(err("pattern.short", "Use a shorter file name pattern."));
     }
     let mut rest = pattern;
     while let Some(ch) = rest.chars().next() {
@@ -248,11 +249,13 @@ pub fn validate_pattern(pattern: &str) -> Result<(), PatternError> {
                 continue;
             }
             return Err(err(
+                "pattern.tokens",
                 "Only the tokens {date}, {time}, and {computer} are supported.",
             ));
         }
         if !is_safe_char(ch) {
             return Err(err(
+                "pattern.symbols",
                 "File names cannot include \\ / : * ? \" < > | or other symbols.",
             ));
         }
@@ -277,7 +280,7 @@ pub fn render_stem(
         || stem.ends_with(' ')
         || reserved_windows_name(&stem)
     {
-        return Err(err("That pattern does not make a usable file name."));
+        return Err(err("pattern.unusable", "That pattern does not make a usable file name."));
     }
     Ok(stem)
 }
@@ -309,10 +312,10 @@ pub fn sanitize_computer(raw: &str) -> String {
 pub fn validate_save_folder(path: &Path) -> Result<(), PatternError> {
     let text = path.to_string_lossy();
     if text.contains("://") || text.starts_with("\\\\") || text.starts_with("//") {
-        return Err(err("Choose a folder on this computer."));
+        return Err(err("pattern.folder", "Choose a folder on this computer."));
     }
     if !path.is_absolute() {
-        return Err(err("Choose a full folder path."));
+        return Err(err("pattern.path", "Choose a full folder path."));
     }
     Ok(())
 }
@@ -348,8 +351,9 @@ fn reserved_windows_name(stem: &str) -> bool {
     )
 }
 
-fn err(message: &str) -> PatternError {
+fn err(code: &'static str, message: &str) -> PatternError {
     PatternError {
+        code,
         message: message.to_string(),
     }
 }

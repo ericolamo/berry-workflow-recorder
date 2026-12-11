@@ -7,7 +7,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static DIRTY: AtomicBool = AtomicBool::new(false);
-static POWER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static LOCKED: AtomicBool = AtomicBool::new(false);
+static SLEEPING: AtomicBool = AtomicBool::new(false);
 
 pub fn start() {
     #[cfg(windows)]
@@ -20,19 +21,20 @@ pub fn take_dirty() -> bool {
     DIRTY.swap(false, Ordering::SeqCst)
 }
 
-pub fn take_power() -> Option<recorder_core::PowerEvent> {
-    match POWER.swap(0, Ordering::SeqCst) {
-        1 => Some(recorder_core::PowerEvent::Lock),
-        2 => Some(recorder_core::PowerEvent::Unlock),
-        3 => Some(recorder_core::PowerEvent::Suspend),
-        4 => Some(recorder_core::PowerEvent::Resume),
-        _ => None,
+pub fn power_flags() -> recorder_core::PowerFlags {
+    recorder_core::PowerFlags {
+        locked: LOCKED.load(Ordering::SeqCst),
+        sleeping: SLEEPING.load(Ordering::SeqCst),
     }
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
-fn store_power(code: u8) {
-    POWER.store(code, Ordering::SeqCst);
+fn set_locked(locked: bool) {
+    LOCKED.store(locked, Ordering::SeqCst);
+    DIRTY.store(true, Ordering::SeqCst);
+}
+
+fn set_sleeping(sleeping: bool) {
+    SLEEPING.store(sleeping, Ordering::SeqCst);
     DIRTY.store(true, Ordering::SeqCst);
 }
 
@@ -52,6 +54,7 @@ mod windows {
     const WM_POWERBROADCAST: u32 = 0x0218;
     const PBT_APMSUSPEND: usize = 0x0004;
     const PBT_APMRESUMESUSPEND: usize = 0x0007;
+    const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
     const WTS_SESSION_LOCK: usize = 0x7;
     const WTS_SESSION_UNLOCK: usize = 0x8;
     const NOTIFY_FOR_THIS_SESSION: u32 = 0;
@@ -118,13 +121,15 @@ mod windows {
 
     unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize {
         if msg == WM_WTSSESSION_CHANGE && wparam == WTS_SESSION_LOCK {
-            super::store_power(1);
+            super::set_locked(true);
         } else if msg == WM_WTSSESSION_CHANGE && wparam == WTS_SESSION_UNLOCK {
-            super::store_power(2);
+            super::set_locked(false);
         } else if msg == WM_POWERBROADCAST && wparam == PBT_APMSUSPEND {
-            super::store_power(3);
-        } else if msg == WM_POWERBROADCAST && wparam == PBT_APMRESUMESUSPEND {
-            super::store_power(4);
+            super::set_sleeping(true);
+        } else if msg == WM_POWERBROADCAST
+            && (wparam == PBT_APMRESUMESUSPEND || wparam == PBT_APMRESUMEAUTOMATIC)
+        {
+            super::set_sleeping(false);
         } else if msg == WM_DISPLAYCHANGE || msg == WM_DEVICECHANGE {
             mark();
         }
@@ -212,6 +217,78 @@ mod macos {
         let status = unsafe { CGDisplayRegisterReconfigurationCallback(changed, std::ptr::null_mut()) };
         if status != 0 {
             crate::logutil::log(&format!("display watch callback was refused ({status})"));
+        }
+        let _ = std::thread::Builder::new()
+            .name("power-watch".into())
+            .spawn(watch_power);
+    }
+
+    #[link(name = "System")]
+    extern "C" {
+        fn notify_register_file_descriptor(
+            name: *const i8,
+            notify_fd: *mut i32,
+            flags: i32,
+            out_token: *mut i32,
+        ) -> u32;
+    }
+
+    fn watch_power() {
+        use std::io::Read;
+        use std::os::unix::io::FromRawFd;
+        let mut fd = -1i32;
+        let mut lock_token = 0i32;
+        let mut unlock_token = 0i32;
+        let mut sleep_token = 0i32;
+        let mut wake_token = 0i32;
+        unsafe {
+            if notify_register_file_descriptor(
+                c"com.apple.screenIsLocked".as_ptr(),
+                &mut fd,
+                0,
+                &mut lock_token,
+            ) != 0
+            {
+                return;
+            }
+            if notify_register_file_descriptor(
+                c"com.apple.screenIsUnlocked".as_ptr(),
+                &mut fd,
+                0,
+                &mut unlock_token,
+            ) != 0
+                || notify_register_file_descriptor(
+                    c"com.apple.system.powermanagement.sleep".as_ptr(),
+                    &mut fd,
+                    0,
+                    &mut sleep_token,
+                ) != 0
+                || notify_register_file_descriptor(
+                    c"com.apple.system.powermanagement.wake".as_ptr(),
+                    &mut fd,
+                    0,
+                    &mut wake_token,
+                ) != 0
+            {
+                return;
+            }
+        }
+        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let mut buf = [0u8; 4];
+        loop {
+            if file.read_exact(&mut buf).is_err() {
+                break;
+            }
+            let token = i32::from_ne_bytes(buf);
+            if token == lock_token {
+                super::set_locked(true);
+            } else if token == unlock_token {
+                super::set_locked(false);
+            } else if token == sleep_token {
+                super::set_sleeping(true);
+            } else if token == wake_token {
+                super::set_sleeping(false);
+            }
         }
     }
 }

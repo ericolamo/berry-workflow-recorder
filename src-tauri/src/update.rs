@@ -119,7 +119,7 @@ fn windows_open(url: &str) -> Result<(), String> {
     if status > 32 {
         Ok(())
     } else {
-        Err("could not open the download".into())
+        Err(crate::i18n::t("dialog.openDownload"))
     }
 }
 
@@ -259,12 +259,7 @@ fn winhttp_proxy() -> Option<String> {
         if !config.bypass.is_null() {
             GlobalFree(config.bypass as *mut std::ffi::c_void);
         }
-        let first = text.split([';', ' ']).next().unwrap_or("").trim().to_string();
-        if first.is_empty() {
-            None
-        } else {
-            Some(first)
-        }
+        parse_winhttp_proxy(&text)
     }
 }
 
@@ -285,9 +280,47 @@ pub fn url_is_https(url: &str) -> bool {
 /// `candidate` is newer than `current` when its major.minor.patch is greater.
 /// A missing minor or patch counts as 0, so `0.3` and `0.3.0` are the same.
 pub fn is_newer(candidate: &str, current: &str) -> bool {
+    if has_prerelease(candidate) {
+        return false;
+    }
     match (parse_version(candidate), parse_version(current)) {
         (Some(candidate), Some(current)) => candidate > current,
         _ => false,
+    }
+}
+
+fn has_prerelease(text: &str) -> bool {
+    let text = text.trim().trim_start_matches(['v', 'V']);
+    text.split('.').any(|part| part.contains('-') || part.contains('+'))
+}
+
+/// WinHTTP returns `http=host:port;https=host:port` or a bare `host:port`.
+pub fn parse_winhttp_proxy(text: &str) -> Option<String> {
+    let mut https = None;
+    let mut http = None;
+    let mut bare = None;
+    for part in text.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some(rest) = part.strip_prefix("https=") {
+            https = Some(normalize_proxy(rest));
+        } else if let Some(rest) = part.strip_prefix("http=") {
+            http = Some(normalize_proxy(rest));
+        } else if bare.is_none() && !part.contains('=') {
+            bare = Some(normalize_proxy(part));
+        }
+    }
+    https.or(http).or(bare).filter(|value| !value.ends_with("://"))
+}
+
+fn normalize_proxy(value: &str) -> String {
+    let value = value.trim();
+    if value.starts_with("http://") || value.starts_with("https://") {
+        value.to_string()
+    } else {
+        format!("http://{value}")
     }
 }
 
@@ -336,6 +369,26 @@ mod tests {
         assert!(!is_newer("0.3.0", "0.3"));
         assert!(is_newer("0.3.1", "0.3"));
         assert!(is_newer("0.4", "0.3.1"));
+        assert!(is_newer("0.5", "0.4"));
+        assert!(is_newer("0.10", "0.9"));
+        assert!(!is_newer("0.4", "0.4.0"));
+        assert!(is_newer("0.4.1", "0.4"));
+        assert!(is_newer("v0.5", "0.4.0"));
+        assert!(!is_newer("0.5.0-beta", "0.4.9"));
+        assert!(!is_newer("0.5.0-beta", "0.5.0"));
+    }
+
+    #[test]
+    fn winhttp_proxy_reads_the_https_pair() {
+        assert_eq!(
+            parse_winhttp_proxy("http=proxy:8080;https=secure:8443"),
+            Some("http://secure:8443".into())
+        );
+        assert_eq!(
+            parse_winhttp_proxy("http://proxy.example:8080"),
+            Some("http://proxy.example:8080".into())
+        );
+        assert_eq!(parse_winhttp_proxy("http="), None);
     }
 
     #[test]

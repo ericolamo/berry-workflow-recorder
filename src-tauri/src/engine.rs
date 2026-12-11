@@ -11,17 +11,17 @@ use crate::settings_file;
 use crate::ui;
 use chrono::Local;
 use recorder_core::{
-    apply_power, bytes_needed_to_finish, command, concat_args, concat_attempts,
+    bytes_needed_to_finish, bytes_needed_to_reencode, command, concat_args, concat_attempts,
     concat_pad_script_args, concat_script, decide_recovery, deliver_recording, displays_changed,
     duration_is_acceptable, duration_probe_args, encode_segment_args, estimate_8h_bytes,
     estimate_bytes, fallback_folders, ffmpeg_error_summary, handles_changed,
     keep_waiting_for_encoder, merge_notices, pace_is_behind, stable_long_enough, included_inputs,
     join_batches, join_plan, layout_monitors, list_segment_names, mp4_duration_secs,
     mp4_looks_finalized, normalize_segment_args, pad_filter_graph, parse_media_duration,
-    read_manifest, read_published_marker, recording_file, reencode_scale_args, refresh_needed,
-    remove_session_dir, render_frame, resolve_ffmpeg, scaled_output, segment_fault, segment_name,
-    should_quarantine, unique_session_name, utc_session_id, wall_from_offset, write_manifest,
-    write_published_marker, Delivery, EncodeSettings, FolderRole, Fps, HoldState, PowerEvent,
+    parse_segment_index, read_manifest, read_published_marker, recording_file, reencode_scale_args,
+    refresh_needed, remove_session_dir, render_frame, resolve_ffmpeg, scaled_output, segment_fault,
+    segment_fault_for, segment_name, unique_session_name, utc_session_id, wall_from_offset,
+    write_manifest, write_published_marker, Delivery, EncodeSettings, FolderRole, Fps, PowerFlags,
     FramePixels, JoinPlan, JoinedFile, Layout, Manifest, MonitorRecord, OutputLimits,
     RecoveryAction, RecoveryInput, SegmentFault, SegmentNote, SegmentReadability, StdPlacement,
     JOINED_FILE_NAME, JOIN_BATCH, PLACEHOLDER_EDGE, SEGMENT_DURATION,
@@ -76,6 +76,9 @@ struct Active {
     rebound_for_black: bool,
     placeholder: bool,
     paused: bool,
+    user_paused: bool,
+    power: PowerFlags,
+    disk_held: bool,
     system_held: bool,
     pending_since: Option<Instant>,
     frames_sent: u32,
@@ -116,12 +119,14 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
         }
     };
     log(&format!("encoder {}", ffmpeg.display()));
-    recover_all(app, &ffmpeg);
+    let mut deferred = recover_all(app, &ffmpeg, &rx);
 
     let mut active: Option<Active> = None;
 
     loop {
-        let command = if active.is_some() {
+        let command = if let Some(cmd) = deferred.take() {
+            Some(cmd)
+        } else if active.is_some() {
             let wait = active
                 .as_ref()
                 .map(|session| {
@@ -148,9 +153,14 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
         match command {
             Some(Command::Start) if active.is_none() => match Active::start(&ffmpeg) {
                 Ok(session) => {
-                    session.sync_live(Phase::Recording);
+                    let phase = if session.paused {
+                        Phase::Paused
+                    } else {
+                        Phase::Recording
+                    };
+                    session.sync_live(phase);
                     active = Some(session);
-                    post(app, Note::Phase(Phase::Recording));
+                    post(app, Note::Phase(phase));
                 }
                 Err(message) => post(
                     app,
@@ -162,6 +172,7 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
             },
             Some(Command::Pause) => {
                 if let Some(session) = active.as_mut() {
+                    session.user_paused = true;
                     session.paused = true;
                     session.fold_elapsed();
                     if let Err(message) = session.close_segment() {
@@ -172,7 +183,31 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
                 }
             }
             Some(Command::Resume) => {
-                let resume_error = if let Some(session) = active.as_mut() {
+                let blocked = active.as_ref().is_some_and(|session| {
+                    if session.disk_held && !disk_is_low(&session.dir, session.bytes_per_frame) {
+                        return false;
+                    }
+                    session.power.held() || session.disk_held
+                });
+                if blocked {
+                    let disk = active.as_ref().is_some_and(|session| session.disk_held);
+                    post(
+                        app,
+                        Note::Info {
+                            title: crate::i18n::t("status.paused"),
+                            body: if disk {
+                                crate::i18n::t("dialog.diskLow")
+                            } else {
+                                crate::i18n::t("status.locked.detail")
+                            },
+                        },
+                    );
+                }
+                let resume_error = if blocked {
+                    None
+                } else if let Some(session) = active.as_mut() {
+                    session.disk_held = false;
+                    session.user_paused = false;
                     session.paused = false;
                     if session.poll_displays(&ffmpeg).unwrap_or(false) {
                         post(app, Note::Live);
@@ -227,17 +262,21 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
             }
             Some(Command::Recover) if active.is_none() => {
                 post(app, Note::Phase(Phase::Saving));
-                if !recover_all(app, &ffmpeg) {
-                    post(app, Note::Phase(Phase::Idle));
-                }
+                deferred = recover_all(app, &ffmpeg, &rx);
             }
-            Some(Command::Shutdown) => {
-                if let Some(mut session) = active.take() {
-                    session.fold_elapsed();
-                    let _ = session.close_segment();
+            Some(Command::Exclusions(ids)) => {
+                if let Some(session) = active.as_mut() {
+                    if session.excluded != ids {
+                        session.excluded = ids;
+                        if let Ok(desktop) = Desktop::open() {
+                            if session.paused {
+                                let _ = session.install_desktop(desktop);
+                            } else {
+                                let _ = session.retarget(&ffmpeg, desktop);
+                            }
+                        }
+                    }
                 }
-                post(app, Note::Exit);
-                break;
             }
             Some(Command::Quit) => {
                 if let Some(mut session) = active.take() {
@@ -274,6 +313,24 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
                             );
                         }
                     }
+                    if disk_is_low(&session.dir, session.bytes_per_frame) && !session.disk_held {
+                        let _ = session.close_segment();
+                        session.disk_held = true;
+                        session.paused = true;
+                        session.sync_live(Phase::Paused);
+                        post(
+                            app,
+                            Note::Info {
+                                title: crate::i18n::t("status.paused"),
+                                body: crate::i18n::t("dialog.diskLow"),
+                            },
+                        );
+                        post(app, Note::Phase(Phase::Paused));
+                    }
+                    if let Some(flags) = session.take_power_change() {
+                        let _ = session.apply_power_flags(&ffmpeg, flags);
+                        post(app, Note::Live);
+                    }
                     match session.poll_displays(&ffmpeg) {
                         Ok(true) => post(app, Note::Live),
                         Ok(false) => {}
@@ -289,7 +346,8 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
                             Some((
                                 session.dir.clone(),
                                 format!(
-                                    "Recording stopped because the encoder closed early. {message}"
+                                    "{}\n\n{message}",
+                                    crate::i18n::t("encoder.stopped")
                                 ),
                             ))
                         }
@@ -385,9 +443,9 @@ fn finish_and_report(
         Outcome::Placed(delivery) => announce(app, delivery, save_dir, prefix),
         Outcome::Empty => {
             let body = if prefix.is_empty() {
-                "No frames were saved.".into()
+                crate::i18n::t("dialog.nothing.body")
             } else {
-                format!("{prefix}\n\nNo frames were saved.")
+                format!("{prefix}\n\n{}", crate::i18n::t("dialog.nothing.body"))
             };
             post(
                 app,
@@ -471,50 +529,46 @@ fn announce(app: &AppHandle, delivery: Delivery, chosen: &Path, prefix: &str) {
     );
 }
 
-fn recover_all(app: &AppHandle, ffmpeg: &Path) -> bool {
+fn recover_all(app: &AppHandle, ffmpeg: &Path, rx: &Receiver<Command>) -> Option<Command> {
     let root = paths::sessions_dir();
     let Ok(entries) = fs::read_dir(&root) else {
-        return false;
+        return None;
     };
     let mut dirs: Vec<PathBuf> = entries
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.path())
         .filter(|path| path.is_dir())
         .collect();
-    dirs.retain(|path| {
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .map(|name| !name.starts_with("failed-"))
-            .unwrap_or(false)
-    });
     dirs.sort();
     if dirs.is_empty() {
-        return false;
+        return None;
     }
     post(app, Note::Phase(Phase::Saving));
     let mut saved = Vec::new();
     let mut leftover = Vec::new();
+    let mut deferred = None;
     for dir in dirs {
+        if deferred.is_none() {
+            if let Ok(cmd) = rx.try_recv() {
+                deferred = Some(cmd);
+                leftover.push(dir.display().to_string());
+                continue;
+            }
+        } else {
+            leftover.push(dir.display().to_string());
+            continue;
+        }
         let (save_dir, pattern, computer) = current_target();
         match finish_directory(ffmpeg, &dir, &save_dir, &pattern, &computer) {
             Outcome::Placed(delivery) => saved.push(delivery.path.display().to_string()),
             Outcome::Empty => {}
-            Outcome::Failed { .. } => {
-                let attempts = bump_attempts(&dir);
-                if should_quarantine(attempts) {
-                    if let Some(parked) = quarantine_session(&dir) {
-                        leftover.push(parked.display().to_string());
-                    }
-                } else {
-                    leftover.push(dir.display().to_string());
-                }
-            }
+            Outcome::Failed { .. } => leftover.push(dir.display().to_string()),
         }
     }
     let report = merge_notices(&saved, &leftover);
     if report.saved.is_empty() && report.leftover.is_empty() {
         post(app, Note::Phase(Phase::Idle));
-        return false;
+        return deferred;
     }
     let mut lines = Vec::new();
     for path in &report.saved {
@@ -532,22 +586,7 @@ fn recover_all(app: &AppHandle, ffmpeg: &Path) -> bool {
             can_retry: !report.leftover.is_empty(),
         },
     );
-    true
-}
-
-fn bump_attempts(dir: &Path) -> u32 {
-    let path = dir.join("attempts.txt");
-    let current = fs::read_to_string(&path).ok().and_then(|text| text.trim().parse().ok()).unwrap_or(0);
-    let next = current + 1;
-    let _ = fs::write(path, next.to_string());
-    next
-}
-
-fn quarantine_session(dir: &Path) -> Option<PathBuf> {
-    let name = dir.file_name()?.to_string_lossy();
-    let dest = dir.parent()?.join(format!("failed-{name}"));
-    fs::rename(dir, &dest).ok()?;
-    Some(dest)
+    deferred
 }
 
 fn finish_directory(
@@ -562,12 +601,19 @@ fn finish_directory(
     let joined_path = dir.join(JOINED_FILE_NAME);
     let joined_present = joined_path.is_file();
     let names = segment_names(dir);
+    let open_ms = open_ms_by_name(dir);
     let segments: Vec<SegmentReadability> = names
         .iter()
         .map(|name| SegmentReadability {
             name: name.clone(),
-            readable: segment_fault(&dir.join(name)).is_none(),
+            readable: segment_fault_for(&dir.join(name), open_ms.get(name).copied().unwrap_or(0))
+                .is_none(),
         })
+        .collect();
+    let readable: Vec<String> = segments
+        .iter()
+        .filter(|segment| segment.readable)
+        .map(|segment| segment.name.clone())
         .collect();
     let input = RecoveryInput {
         published_dest_exists,
@@ -579,19 +625,31 @@ fn finish_directory(
     };
     match decide_recovery(&input) {
         RecoveryAction::DiscardSession => {
-            let _ = remove_session_dir(dir);
-            Outcome::Empty
+            if names.iter().any(|name| dir.join(name).is_file()) {
+                Outcome::Failed {
+                    message: crate::i18n::fill(
+                        "join.kept",
+                        &[("path", &dir.display().to_string())],
+                    ),
+                    leftover: Some(dir.to_path_buf()),
+                }
+            } else {
+                let _ = remove_session_dir(dir);
+                Outcome::Empty
+            }
         }
         RecoveryAction::PublishJoined => {
-            if joined_duration_ok(ffmpeg, dir, &names) {
-                publish(dir, save_dir, pattern, computer)
+            if joined_duration_ok(ffmpeg, dir, &readable) {
+                publish(dir, save_dir, pattern, computer, &readable)
             } else {
                 let _ = fs::remove_file(&joined_path);
                 if joined_path.is_file() {
                     Outcome::Failed {
-                        message: "could not join the segments. the previous file did not check out"
-                            .into(),
-                        leftover: Some(joined_path),
+                        message: crate::i18n::fill(
+                            "join.failed",
+                            &[("detail", &crate::i18n::t("join.checkout"))],
+                        ),
+                        leftover: Some(dir.to_path_buf()),
                     }
                 } else {
                     finish_directory(ffmpeg, dir, save_dir, pattern, computer)
@@ -599,23 +657,22 @@ fn finish_directory(
             }
         }
         RecoveryAction::Concat(names) => {
-            let mut last_error = String::from("could not join the segments");
+            let mut last_error = crate::i18n::fill(
+                "join.failed",
+                &[("detail", &crate::i18n::t("join.none"))],
+            );
             for attempt in concat_attempts(&names) {
                 match concat_segments(ffmpeg, dir, &attempt) {
-                    Ok(()) => return publish(dir, save_dir, pattern, computer),
+                    Ok(()) => return publish(dir, save_dir, pattern, computer, &attempt),
                     Err(err) => last_error = err,
                 }
             }
             Outcome::Failed {
                 message: format!(
-                    "{last_error}\n\nThe pieces are still in {} and this app will try again the next time you open it.",
-                    dir.display()
+                    "{last_error}\n\n{}",
+                    crate::i18n::fill("join.kept", &[("path", &dir.display().to_string())])
                 ),
-                leftover: if joined_path.is_file() {
-                    Some(joined_path.clone())
-                } else {
-                    None
-                },
+                leftover: Some(dir.to_path_buf()),
             }
         }
     }
@@ -625,33 +682,27 @@ fn concat_segments(ffmpeg: &Path, dir: &Path, names: &[String]) -> Result<(), St
     let joined = dir.join(JOINED_FILE_NAME);
     let segment_bytes: u64 = names.iter().filter_map(|name| fs::metadata(dir.join(name)).ok()).map(|meta| meta.len()).sum();
     let needed = bytes_needed_to_finish(segment_bytes);
-    if let Some(free) = crate::disk::free_bytes(dir) {
-        if free < needed {
-            return Err(crate::i18n::fill(
-                "dialog.disk.body",
-                &[
-                    ("folder", &dir.display().to_string()),
-                    ("gb", &format_gb(needed)),
-                ],
-            ));
-        }
+    if let Some(message) = refuse_if_disk_low(dir, needed) {
+        return Err(message);
     }
     let _ = fs::remove_file(&joined);
-    // `segment_fault` already drops empty and unfinished pieces. Launching
-    // ffmpeg once per segment here only to decode a tenth of a second, and
-    // again to print the duration, is what flashed a console for every piece
-    // when the app opened. Duration is read from the MP4 boxes instead.
     let mut usable = Vec::new();
     for name in names {
         let path = dir.join(name);
         if let Some(fault) = segment_fault(&path) {
-            log(&format!("skipping {name}: {}", fault_label(fault)));
-            continue;
+            log(&format!("keeping {name}: {}", fault_label(fault)));
+            return Err(crate::i18n::fill(
+                "join.failed",
+                &[("detail", &crate::i18n::t("join.none"))],
+            ));
         }
         usable.push(name.clone());
     }
     if usable.is_empty() {
-        return Err("could not join the segments. no piece could be read".into());
+        return Err(crate::i18n::fill(
+            "join.failed",
+            &[("detail", &crate::i18n::t("join.none"))],
+        ));
     }
     let sizes = segment_output_sizes(dir, &usable);
     let dims: Vec<(u32, u32)> = sizes.iter().map(|(_, w, h)| (*w, *h)).collect();
@@ -670,6 +721,9 @@ fn concat_segments(ffmpeg: &Path, dir: &Path, names: &[String]) -> Result<(), St
         }
         let (width, height) = dims.first().copied().unwrap_or((2, 2));
         let paths: Vec<PathBuf> = usable.iter().map(|name| dir.join(name)).collect();
+        if let Some(message) = refuse_if_disk_low(dir, bytes_needed_to_reencode(segment_bytes)) {
+            return Err(message);
+        }
         match reencode_then_copy(ffmpeg, dir, &paths, &joined, width, height, &settings) {
             Ok(()) => return accept_join(ffmpeg, &joined, &durations),
             Err(err) => errors.push(err),
@@ -678,6 +732,9 @@ fn concat_segments(ffmpeg: &Path, dir: &Path, names: &[String]) -> Result<(), St
     if let JoinPlan::Pad { width, height } = join_plan(&dims) {
         log(&format!("joining {} segments onto a {width}x{height} canvas", usable.len()));
         let paths: Vec<PathBuf> = usable.iter().map(|name| dir.join(name)).collect();
+        if let Some(message) = refuse_if_disk_low(dir, bytes_needed_to_reencode(segment_bytes)) {
+            return Err(message);
+        }
         match pad_concat(ffmpeg, dir, &paths, &joined, width, height, &settings) {
             Ok(()) => return accept_join(ffmpeg, &joined, &durations),
             Err(err) => errors.push(err),
@@ -694,9 +751,9 @@ fn concat_segments(ffmpeg: &Path, dir: &Path, names: &[String]) -> Result<(), St
         }
     }
     let _ = fs::remove_file(&joined);
-    Err(errors
-        .pop()
-        .unwrap_or_else(|| "could not join the segments".into()))
+    Err(errors.pop().unwrap_or_else(|| {
+        crate::i18n::fill("join.failed", &[("detail", &crate::i18n::t("join.none"))])
+    }))
 }
 
 fn fault_label(fault: SegmentFault) -> &'static str {
@@ -714,8 +771,12 @@ fn accept_join(ffmpeg: &Path, joined: &Path, durations: &[f64]) -> Result<(), St
         return Ok(());
     }
     let _ = fs::remove_file(joined);
-    Err(format!(
-        "could not join the segments. the joined file did not match the pieces ({output:.1}s)"
+    Err(crate::i18n::fill(
+        "join.failed",
+        &[(
+            "detail",
+            &crate::i18n::fill("join.mismatch", &[("seconds", &format!("{output:.1}"))]),
+        )],
     ))
 }
 
@@ -741,7 +802,10 @@ fn copy_concat(ffmpeg: &Path, dir: &Path, names: &[String], joined: &Path) -> Re
     if mp4_looks_finalized(joined) {
         Ok(())
     } else {
-        Err("could not join the segments. the copy did not finish".into())
+        Err(crate::i18n::fill(
+            "join.failed",
+            &[("detail", &crate::i18n::t("join.copy"))],
+        ))
     }
 }
 
@@ -762,7 +826,10 @@ fn pad_concat(
     if mp4_looks_finalized(joined) {
         Ok(())
     } else {
-        Err("could not join the segments. the padded file did not finish".into())
+        Err(crate::i18n::fill(
+            "join.failed",
+            &[("detail", &crate::i18n::t("join.pad"))],
+        ))
     }
 }
 
@@ -777,7 +844,10 @@ fn batch_concat(
 ) -> Result<(), String> {
     let batches = join_batches(inputs, JOIN_BATCH);
     if batches.len() <= 1 {
-        return Err("could not join the segments. nothing to batch".into());
+        return Err(crate::i18n::fill(
+            "join.failed",
+            &[("detail", &crate::i18n::t("join.batch"))],
+        ));
     }
     let mut parts = Vec::new();
     for (index, batch) in batches.iter().enumerate() {
@@ -812,11 +882,25 @@ fn reencode_then_copy(
             &reencode_scale_args(input, &output, width, height, settings),
         ) {
             Ok(()) if mp4_looks_finalized(&output) => names.push(name),
-            _ => log(&format!("skipping a piece that did not re-encode: {}", input.display())),
+            _ => {
+                return Err(crate::i18n::fill(
+                    "join.failed",
+                    &[(
+                        "detail",
+                        &crate::i18n::fill(
+                            "join.reencode",
+                            &[("name", &input.display().to_string())],
+                        ),
+                    )],
+                ));
+            }
         }
     }
     if names.is_empty() {
-        return Err("could not join the segments. no piece could be re-encoded".into());
+        return Err(crate::i18n::fill(
+            "join.failed",
+            &[("detail", &crate::i18n::t("join.none"))],
+        ));
     }
     copy_concat(ffmpeg, dir, &names, joined)
 }
@@ -840,12 +924,25 @@ fn normalize_concat(
             &normalize_segment_args(input, &output, width, height, settings),
         ) {
             Ok(()) if mp4_looks_finalized(&output) => names.push(name),
-            Ok(()) => log(&format!("skipping a piece that did not normalize: {}", input.display())),
-            Err(err) => log(&format!("skipping {}: {err}", input.display())),
+            Ok(()) | Err(_) => {
+                return Err(crate::i18n::fill(
+                    "join.failed",
+                    &[(
+                        "detail",
+                        &crate::i18n::fill(
+                            "join.reencode",
+                            &[("name", &input.display().to_string())],
+                        ),
+                    )],
+                ));
+            }
         }
     }
     if names.is_empty() {
-        return Err("could not join the segments. no piece could be re-encoded".into());
+        return Err(crate::i18n::fill(
+            "join.failed",
+            &[("detail", &crate::i18n::t("join.none"))],
+        ));
     }
     copy_concat(ffmpeg, dir, &names, joined)
 }
@@ -875,20 +972,20 @@ fn run_ffmpeg(ffmpeg: &Path, args: &[String]) -> Result<(), String> {
         .stderr(Stdio::piped());
     let child = child_cmd
         .spawn()
-        .map_err(|err| format!("could not run the encoder: {err}"))?;
+        .map_err(|err| crate::i18n::fill("encoder.run", &[("error", &err.to_string())]))?;
     let pid = child.id();
     crate::instance::track_child(pid);
     let output = child
         .wait_with_output()
-        .map_err(|err| format!("could not run the encoder: {err}"))?;
+        .map_err(|err| crate::i18n::fill("encoder.run", &[("error", &err.to_string())]))?;
     crate::instance::forget_child(pid);
     if output.status.success() {
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
-    Err(format!(
-        "could not join the segments. {}",
-        ffmpeg_error_summary(&stderr)
+    Err(crate::i18n::fill(
+        "join.failed",
+        &[("detail", &ffmpeg_error_summary(&stderr))],
     ))
 }
 
@@ -896,7 +993,13 @@ fn format_gb(bytes: u64) -> String {
     format!("{:.1}", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
 }
 
-fn publish(dir: &Path, save_dir: &Path, pattern: &str, computer: &str) -> Outcome {
+fn publish(
+    dir: &Path,
+    save_dir: &Path,
+    pattern: &str,
+    computer: &str,
+    included: &[String],
+) -> Outcome {
     let joined = dir.join(JOINED_FILE_NAME);
     let manifest = read_manifest(&dir.join("manifest.json")).ok();
     let when = manifest
@@ -927,9 +1030,7 @@ fn publish(dir: &Path, save_dir: &Path, pattern: &str, computer: &str) -> Outcom
                 if let Err(err) = write_published_marker(dir, &delivery.path) {
                     log(&format!("published marker: {err}"));
                 }
-                if let Err(err) = remove_session_dir(dir) {
-                    log(&format!("session cleanup: {err}"));
-                }
+                release_published_segments(dir, included);
             } else {
                 log(&format!(
                     "save refused; recording remains at {}",
@@ -939,9 +1040,12 @@ fn publish(dir: &Path, save_dir: &Path, pattern: &str, computer: &str) -> Outcom
             Outcome::Placed(delivery)
         }
         Err(message) => Outcome::Failed {
-            message: format!(
-                "Could not name the recording ({message}). The joined file is still in {}.",
-                joined.display()
+            message: crate::i18n::fill(
+                "dialog.nameFail",
+                &[
+                    ("message", &message),
+                    ("path", &joined.display().to_string()),
+                ],
             ),
             leftover: if joined.is_file() { Some(joined) } else { None },
         },
@@ -987,23 +1091,6 @@ impl Active {
         if desktop.descriptions().is_empty() {
             return Err(crate::i18n::t("dialog.noDisplays"));
         }
-        let needed = bytes_needed_to_finish(estimate_8h_bytes(
-            settings.fps,
-            settings.resolution,
-            1920,
-            1080,
-        ));
-        if let Some(free) = crate::disk::free_bytes(&paths::sessions_dir()) {
-            if free < needed {
-                return Err(crate::i18n::fill(
-                    "dialog.disk.body",
-                    &[
-                        ("folder", &paths::sessions_dir().display().to_string()),
-                        ("gb", &format_gb(needed)),
-                    ],
-                ));
-            }
-        }
         live::set_monitors(included_inputs(desktop.descriptions(), &[]));
         desktop.exclude(&settings.excluded_monitors);
         if desktop.inputs().is_empty() {
@@ -1024,6 +1111,23 @@ impl Active {
         );
         layout.output_width = output_w;
         layout.output_height = output_h;
+        let needed = bytes_needed_to_finish(estimate_8h_bytes(
+            settings.fps,
+            settings.resolution,
+            layout.canvas_width,
+            layout.canvas_height,
+        ));
+        if let Some(free) = crate::disk::free_bytes(&paths::sessions_dir()) {
+            if free < needed {
+                return Err(crate::i18n::fill(
+                    "dialog.disk.body",
+                    &[
+                        ("folder", &paths::sessions_dir().display().to_string()),
+                        ("gb", &format_gb(needed)),
+                    ],
+                ));
+            }
+        }
         for monitor in &layout.monitors {
             log(&format!(
                 "display {} at {},{} {}x{}",
@@ -1134,15 +1238,23 @@ impl Active {
             rebound_for_black: false,
             placeholder: false,
             paused: false,
+            user_paused: false,
+            power: crate::displays::power_flags(),
+            disk_held: false,
             system_held: false,
             pending_since: None,
             frames_sent: 0,
             single_fail: 0,
             last_perm: Instant::now(),
         };
-        session.open_and_write(ffmpeg)?;
-        session.stretch = Some(Instant::now());
-        session.next_frame = Instant::now() + session.frame_interval;
+        if session.power.held() {
+            session.system_held = true;
+            session.paused = true;
+        } else {
+            session.open_and_write(ffmpeg)?;
+            session.stretch = Some(Instant::now());
+            session.next_frame = Instant::now() + session.frame_interval;
+        }
         Ok(session)
     }
 
@@ -1174,9 +1286,10 @@ impl Active {
         let name = segment_name(self.next_index);
         self.next_index = self.next_index.saturating_add(1);
         let path = self.dir.join(&name);
+        let raw = native_layout(&self.layout);
         let args = encode_segment_args(
-            self.layout.output_width,
-            self.layout.output_height,
+            raw.canvas_width,
+            raw.canvas_height,
             self.layout.output_width,
             self.layout.output_height,
             &path,
@@ -1190,7 +1303,9 @@ impl Active {
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr))
             .spawn()
-            .map_err(|err| format!("Could not start the encoder: {err}"))?;
+            .map_err(|err| {
+                format!("{}\n\n{err}", crate::i18n::t("encoder.start"))
+            })?;
         crate::instance::track_child(child.id());
         self.segment = Some(SegmentProc {
             child,
@@ -1207,9 +1322,6 @@ impl Active {
             return Ok(false);
         };
         let current = self.last_list.clone();
-        if let Some(event) = crate::displays::take_power() {
-            return self.on_power(ffmpeg, event);
-        }
         let topology = displays_changed(&current, &observed);
         let handles = handles_changed(&current, &observed);
         let black = recorder_core::black_frames_force_refresh(self.black_streak);
@@ -1260,40 +1372,45 @@ impl Active {
         self.retarget(ffmpeg, desktop)
     }
 
-    fn on_power(&mut self, ffmpeg: &Path, event: PowerEvent) -> Result<bool, String> {
-        let state = if self.paused && !self.system_held {
-            HoldState::UserPaused
-        } else if self.system_held {
-            HoldState::SystemHeld
+    fn take_power_change(&mut self) -> Option<PowerFlags> {
+        let next = crate::displays::power_flags();
+        if next == self.power {
+            None
         } else {
-            HoldState::Running
-        };
-        match apply_power(state, event) {
-            HoldState::SystemHeld if !self.system_held => {
-                let _ = self.close_segment();
-                self.system_held = true;
-                self.paused = true;
-                self.sync_live(Phase::Paused);
-                live::set_lock_hold(true);
-                Ok(true)
-            }
-            HoldState::Running if self.system_held => {
-                self.system_held = false;
-                self.paused = false;
-                self.black_streak = 0;
-                self.rebound_for_black = false;
-                self.single_fail = 0;
-                live::set_lock_hold(false);
-                if let Ok(desktop) = Desktop::open() {
-                    let _ = self.install_desktop(desktop);
-                    let _ = self.open_and_write(ffmpeg);
-                }
-                self.stretch = Some(Instant::now());
-                self.sync_live(Phase::Recording);
-                Ok(true)
-            }
-            _ => Ok(false),
+            Some(next)
         }
+    }
+
+    fn apply_power_flags(&mut self, ffmpeg: &Path, next: PowerFlags) -> Result<bool, String> {
+        let was_held = self.power.held();
+        self.power = next;
+        let held = self.power.held();
+        self.system_held = held;
+        if held && !was_held {
+            let _ = self.close_segment();
+            self.paused = true;
+            self.sync_live(Phase::Paused);
+            live::set_lock_hold(true);
+            return Ok(true);
+        }
+        if !held && was_held && !self.user_paused && !self.disk_held {
+            self.paused = false;
+            self.black_streak = 0;
+            self.rebound_for_black = false;
+            self.single_fail = 0;
+            live::set_lock_hold(false);
+            if self.segment.is_some() {
+                let _ = self.close_segment();
+            }
+            if let Ok(desktop) = Desktop::open() {
+                let _ = self.install_desktop(desktop);
+                let _ = self.open_and_write(ffmpeg);
+            }
+            self.stretch = Some(Instant::now());
+            self.sync_live(Phase::Recording);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn use_placeholder(&mut self, ffmpeg: &Path, desktop: Desktop) -> Result<bool, String> {
@@ -1420,7 +1537,7 @@ impl Active {
 
     fn write_frame(&mut self) -> Result<(), String> {
         let bytes = if self.placeholder {
-            render_frame(&self.layout, &[]).map_err(|err| err.to_string())?
+            render_frame(&native_layout(&self.layout), &[]).map_err(|err| err.to_string())?
         } else {
             let grabbed = self.desktop.grab();
             let expected = self.desktop.inputs().len();
@@ -1456,7 +1573,7 @@ impl Active {
                     rgba: &frame.rgba,
                 })
                 .collect();
-            render_frame(&self.layout, &borrowed).map_err(|err| err.to_string())?
+            render_frame(&native_layout(&self.layout), &borrowed).map_err(|err| err.to_string())?
         };
         let segment = self
             .segment
@@ -1481,21 +1598,31 @@ impl Active {
             return Ok(());
         };
         drop(segment.child.stdin.take());
+        let open_ms = u64::try_from(segment.started.elapsed().as_millis()).unwrap_or(0);
         let encoder_pid = segment.child.id();
         let started = Instant::now();
+        let mut quiet_since = Instant::now();
         let mut previous = fs::metadata(&segment.path).map(|meta| meta.len()).unwrap_or(0);
         let status = loop {
             match segment.child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) => {
                     let size = fs::metadata(&segment.path).map(|meta| meta.len()).unwrap_or(0);
+                    if size > previous {
+                        quiet_since = Instant::now();
+                    }
                     if started.elapsed() >= Duration::from_secs(2)
-                        && !keep_waiting_for_encoder(previous, size, started.elapsed())
+                        && !keep_waiting_for_encoder(
+                            previous,
+                            size,
+                            started.elapsed(),
+                            quiet_since.elapsed(),
+                        )
                     {
                         let _ = segment.child.kill();
                         let _ = segment.child.wait();
                         crate::instance::forget_child(encoder_pid);
-                        return Err("encoder did not finish the segment".into());
+                        return Err(crate::i18n::t("encoder.flush"));
                     }
                     previous = size;
                     thread::sleep(Duration::from_millis(200));
@@ -1514,6 +1641,7 @@ impl Active {
                 canvas_height: self.layout.canvas_height,
                 output_width: self.layout.output_width,
                 output_height: self.layout.output_height,
+                open_ms,
             });
             self.manifest.completed_segments.push(segment.name);
             let _ = write_manifest(&self.dir.join("manifest.json"), &self.manifest);
@@ -1541,6 +1669,79 @@ enum Note {
         can_retry: bool,
     },
     Exit,
+}
+
+fn native_layout(layout: &Layout) -> Layout {
+    let mut native = layout.clone();
+    native.output_width = native.canvas_width.max(2);
+    native.output_height = native.canvas_height.max(2);
+    native
+}
+
+fn disk_is_low(dir: &Path, bytes_per_frame: u64) -> bool {
+    let needed = bytes_per_frame.saturating_mul(60).max(64 * 1024 * 1024);
+    crate::disk::free_bytes(dir).is_some_and(|free| free < needed)
+}
+
+fn refuse_if_disk_low(dir: &Path, needed: u64) -> Option<String> {
+    let free = crate::disk::free_bytes(dir)?;
+    if free < needed {
+        Some(crate::i18n::fill(
+            "dialog.disk.body",
+            &[
+                ("folder", &dir.display().to_string()),
+                ("gb", &format_gb(needed)),
+            ],
+        ))
+    } else {
+        None
+    }
+}
+
+fn open_ms_by_name(dir: &Path) -> std::collections::HashMap<String, u64> {
+    read_manifest(&dir.join("manifest.json"))
+        .map(|manifest| {
+            manifest
+                .segments
+                .into_iter()
+                .map(|note| (note.name, note.open_ms))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn release_published_segments(dir: &Path, included: &[String]) {
+    for name in included {
+        if parse_segment_index(name).is_none() {
+            continue;
+        }
+        let _ = fs::remove_file(dir.join(name));
+        let _ = fs::remove_file(dir.join(format!("{name}.log")));
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("same-")
+                || name.starts_with("norm-")
+                || name.starts_with("batch-")
+                || name == "concat.txt"
+                || name == "filter-graph.txt"
+                || name == JOINED_FILE_NAME
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+    if segment_names(dir).is_empty() {
+        if let Err(err) = remove_session_dir(dir) {
+            log(&format!("session cleanup: {err}"));
+        }
+    } else {
+        log(&format!(
+            "kept segments that were not in the published file at {}",
+            dir.display()
+        ));
+    }
 }
 
 fn post(app: &AppHandle, note: Note) {

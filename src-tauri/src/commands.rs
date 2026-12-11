@@ -148,6 +148,12 @@ pub fn snapshot() -> Snapshot {
         sessions_folder: paths::sessions_dir().display().to_string(),
         local_recordings: paths::data_dir().join("Recordings").display().to_string(),
         cloud_hint: recorder_core::cloud_sync_hint(&folder)
+            .or_else(|| {
+                dirs::home_dir()
+                    .filter(|home| recorder_core::icloud_desktop_and_documents(home))
+                    .filter(|_| folder == crate::paths::desktop_dir())
+                    .map(|_| "iCloud")
+            })
             .unwrap_or("")
             .to_string(),
         pace_warning: live::read().pace_warning,
@@ -157,7 +163,12 @@ pub fn snapshot() -> Snapshot {
 
 #[tauri::command]
 pub fn start_recording(app: AppHandle) -> Result<(), String> {
-    if let Err(message) = crate::permission::ensure_screen_recording() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(crate::permission::ensure_screen_recording());
+    })
+    .map_err(|err| err.to_string())?;
+    if let Err(message) = rx.recv().map_err(|err| err.to_string())? {
         ui::dialog(&crate::i18n::t("dialog.permission.title"), &message);
         return Err(message);
     }
@@ -189,7 +200,7 @@ pub fn refresh_monitors() -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn set_monitor_included(id: String, included: bool) -> Settings {
+pub fn set_monitor_included(app: AppHandle, id: String, included: bool) -> Settings {
     let mut settings = settings_file::load();
     if included {
         settings.excluded_monitors.retain(|item| item != &id);
@@ -197,6 +208,10 @@ pub fn set_monitor_included(id: String, included: bool) -> Settings {
         settings.excluded_monitors.push(id);
     }
     settings_file::save(&settings);
+    ui::send_command(
+        &app,
+        Command::Exclusions(settings.excluded_monitors.clone()),
+    );
     settings
 }
 
@@ -275,9 +290,9 @@ fn warn_unwritable(folder: &Path, message: &str) {
 
 #[tauri::command]
 pub fn save_settings(incoming: Settings) -> Result<Settings, String> {
-    validate_pattern(&incoming.filename_pattern).map_err(|err| err.message)?;
+    validate_pattern(&incoming.filename_pattern).map_err(|err| pattern_text(&err))?;
     if let Some(folder) = &incoming.save_folder {
-        validate_save_folder(folder).map_err(|err| err.message)?;
+        validate_save_folder(folder).map_err(|err| pattern_text(&err))?;
     }
     settings_file::save(&incoming);
     autostart::set_enabled(incoming.launch_at_login);
@@ -288,7 +303,7 @@ pub fn save_settings(incoming: Settings) -> Result<Settings, String> {
 pub fn apply_preset(name: String) -> Result<Settings, String> {
     let mut settings = settings_file::load();
     if !settings.apply_preset(&name) {
-        return Err("Unknown preset.".into());
+        return Err(crate::i18n::t("preset.unknown"));
     }
     settings_file::save(&settings);
     Ok(settings)
@@ -305,7 +320,7 @@ pub fn preview_filename(pattern: String) -> NameCheck {
         Err(err) => NameCheck {
             ok: false,
             preview: String::new(),
-            error: Some(err.message),
+            error: Some(pattern_text(&err)),
         },
     }
 }
@@ -526,7 +541,7 @@ fn windows_shell_execute(path: &str) -> Result<(), String> {
     if status > 32 {
         Ok(())
     } else {
-        Err("could not open the file".into())
+        Err(crate::i18n::t("dialog.openFail"))
     }
 }
 
@@ -542,6 +557,10 @@ mod shell_tests {
         assert!(args[0].contains('&'));
         assert!(args[0].contains('王'));
     }
+}
+
+fn pattern_text(err: &recorder_core::PatternError) -> String {
+    crate::i18n::t(err.code)
 }
 
 fn phase_name(phase: Phase) -> &'static str {

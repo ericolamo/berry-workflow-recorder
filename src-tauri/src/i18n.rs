@@ -77,10 +77,7 @@ pub fn system_language() -> &'static str {
 
 pub fn language_from_locale_name(raw: &str) -> &'static str {
     let name = raw.to_ascii_lowercase().replace('_', "-");
-    if name.starts_with("zh-tw")
-        || name.starts_with("zh-hk")
-        || name.contains("zh-hant")
-    {
+    if name == "zh" || name.starts_with("zh-") {
         "zh-TW"
     } else {
         "en"
@@ -171,6 +168,10 @@ mod tests {
         assert!(chinese["update.available"] == "有可用更新");
         assert_eq!(language_from_locale_name("zh-HK"), "zh-TW");
         assert_eq!(language_from_locale_name("zh-Hant-HK"), "zh-TW");
+        assert_eq!(language_from_locale_name("zh-CN"), "zh-TW");
+        assert_eq!(language_from_locale_name("zh-Hans"), "zh-TW");
+        assert_eq!(language_from_locale_name("zh-SG"), "zh-TW");
+        assert_eq!(language_from_locale_name("zh"), "zh-TW");
         assert_eq!(language_from_locale_name("en-US"), "en");
     }
 }

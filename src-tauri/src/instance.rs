@@ -6,7 +6,7 @@
 //! gone is removed.
 
 use fs4::fs_std::FileExt;
-use recorder_core::{ffmpeg_file_name, launch_step, LaunchStep};
+use recorder_core::ffmpeg_file_name;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -30,28 +30,9 @@ pub fn acquire(dir: &Path) -> Startup {
         reap_recorded(dir);
         return Startup::Primary(lock);
     }
-    let pid = read_pid(dir);
-    let alive = pid.is_some_and(pid_alive);
-    let window = focus_main_window();
-    match launch_step(false, pid, alive, window) {
-        LaunchStep::Start => Startup::ExitQuietly,
-        LaunchStep::ShowAndExit => {
-            signal_show(dir);
-            Startup::ExitQuietly
-        }
-        LaunchStep::ClearStaleAndRetry => {
-            kill_matching_sidecars();
-            let _ = fs::remove_file(dir.join("instance.pid"));
-            let _ = fs::remove_file(dir.join("instance.lock"));
-            if let Some(lock) = try_hold(dir) {
-                reap_recorded(dir);
-                Startup::Primary(lock)
-            } else {
-                signal_show(dir);
-                Startup::ExitQuietly
-            }
-        }
-    }
+    let _ = (read_pid(dir), focus_main_window());
+    signal_show(dir);
+    Startup::ExitQuietly
 }
 
 pub fn take_show_request(dir: &Path) -> bool {
@@ -136,13 +117,17 @@ fn read_pid(dir: &Path) -> Option<u32> {
 fn remember_pid(pid: u32) {
     let dir = crate::paths::data_dir();
     let path = dir.join("encoder.pids");
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .ok();
     if let Some(file) = file.as_mut() {
-        let _ = writeln!(file, "{pid}");
+        let _ = writeln!(file, "{pid} {started}");
     }
 }
 
@@ -161,10 +146,18 @@ fn reap_recorded(dir: &Path) {
         return;
     };
     for line in text.lines() {
-        if let Ok(pid) = line.trim().parse::<u32>() {
-            if pid > 0 && pid != std::process::id() && pid_alive(pid) {
-                terminate(pid);
-            }
+        let mut parts = line.split_whitespace();
+        let Ok(pid) = parts.next().unwrap_or("").parse::<u32>() else {
+            continue;
+        };
+        let recorded_start = parts.next().and_then(|text| text.parse::<u64>().ok()).unwrap_or(0);
+        if pid == 0 || pid == std::process::id() || !pid_alive(pid) {
+            continue;
+        }
+        let image_ok = process_image_is_sidecar(pid);
+        let live_start = process_start_unix_ms(pid).unwrap_or(0);
+        if recorder_core::may_terminate_recorded(image_ok, recorded_start, live_start) {
+            terminate(pid);
         }
     }
     let _ = fs::remove_file(dir.join("encoder.pids"));
@@ -298,6 +291,175 @@ fn focus_main_window() -> bool {
     }
 }
 
+#[allow(dead_code)]
+fn process_image_is_sidecar(pid: u32) -> bool {
+    let Some(image) = process_image(pid) else {
+        return false;
+    };
+    let name = sidecar_name();
+    image
+        .file_name()
+        .and_then(|item| item.to_str())
+        .is_some_and(|item| item.eq_ignore_ascii_case(&name))
+}
+
+fn process_image(pid: u32) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+            fn QueryFullProcessImageNameW(
+                handle: isize,
+                flags: u32,
+                buffer: *mut u16,
+                size: *mut u32,
+            ) -> i32;
+            fn CloseHandle(handle: isize) -> i32;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle == 0 {
+                return None;
+            }
+            let mut buffer = [0u16; 1024];
+            let mut size = buffer.len() as u32;
+            let ok = QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut size);
+            CloseHandle(handle);
+            if ok == 0 || size == 0 {
+                return None;
+            }
+            return Some(PathBuf::from(String::from_utf16_lossy(&buffer[..size as usize])));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn proc_pidpath(pid: i32, buffer: *mut u8, buffersize: u32) -> i32;
+        }
+        let mut buf = [0u8; 1024];
+        let n = unsafe { proc_pidpath(pid as i32, buf.as_mut_ptr(), buf.len() as u32) };
+        if n <= 0 {
+            return None;
+        }
+        Some(PathBuf::from(
+            String::from_utf8_lossy(&buf[..n as usize]).into_owned(),
+        ))
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+fn process_start_unix_ms(pid: u32) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+            fn GetProcessTimes(
+                handle: isize,
+                created: *mut u64,
+                exited: *mut u64,
+                kernel: *mut u64,
+                user: *mut u64,
+            ) -> i32;
+            fn CloseHandle(handle: isize) -> i32;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle == 0 {
+                return None;
+            }
+            let mut created = 0u64;
+            let mut exited = 0u64;
+            let mut kernel = 0u64;
+            let mut user = 0u64;
+            let ok = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user);
+            CloseHandle(handle);
+            if ok == 0 {
+                return None;
+            }
+            // FILETIME is 100ns since 1601-01-01. Unix epoch is 11,644,473,600 seconds later.
+            let unix_100ns = created.saturating_sub(116_444_736_000_000_000);
+            return Some(unix_100ns / 10_000);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rest = stat.split_once(')')?.1.trim_start();
+        let ticks: u64 = rest.split_whitespace().nth(19)?.parse().ok()?;
+        let stat_text = std::fs::read_to_string("/proc/stat").ok()?;
+        let btime = stat_text.lines().find_map(|line| {
+            let rest = line.strip_prefix("btime ")?;
+            rest.trim().parse::<u64>().ok()
+        })?;
+        return Some(btime.saturating_mul(1000) + ticks.saturating_mul(10));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        #[repr(C)]
+        struct ProcBsdInfo {
+            flags: u32,
+            status: u32,
+            xstatus: u32,
+            pid: u32,
+            ppid: u32,
+            uid: u32,
+            gid: u32,
+            ruid: u32,
+            rgid: u32,
+            svuid: u32,
+            svgid: u32,
+            reserved: u32,
+            comm: [u8; 16],
+            name: [u8; 32],
+            nfiles: u32,
+            pgid: u32,
+            pjobc: u32,
+            tdev: u32,
+            tpgid: u32,
+            nice: i32,
+            start_sec: u64,
+            start_usec: u64,
+        }
+        extern "C" {
+            fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut u8, size: i32) -> i32;
+        }
+        const PROC_PIDTBSDINFO: i32 = 3;
+        let mut info = std::mem::MaybeUninit::<ProcBsdInfo>::zeroed();
+        let wrote = unsafe {
+            proc_pidinfo(
+                pid as i32,
+                PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr() as *mut u8,
+                std::mem::size_of::<ProcBsdInfo>() as i32,
+            )
+        };
+        if wrote <= 0 {
+            return None;
+        }
+        let info = unsafe { info.assume_init() };
+        return Some(info.start_sec.saturating_mul(1000) + info.start_usec / 1000);
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+#[allow(dead_code)]
 fn kill_matching_sidecars() {
     let name = sidecar_name();
     let me = std::process::id();

@@ -13,7 +13,7 @@ pub enum Command {
     Resume,
     Stop,
     Quit,
-    /// Close the open segment and exit. Do not join; the next launch will.
-    Shutdown,
     Recover,
+    /// Replace the exclusion list and rotate the open segment when it changes.
+    Exclusions(Vec<String>),
 }

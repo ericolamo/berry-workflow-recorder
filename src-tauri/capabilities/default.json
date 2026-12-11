@@ -10,7 +10,15 @@
     "border-4",
     "border-5",
     "border-6",
-    "border-7"
+    "border-7",
+    "border-8",
+    "border-9",
+    "border-10",
+    "border-11",
+    "border-12",
+    "border-13",
+    "border-14",
+    "border-15"
   ],
   "permissions": ["core:default", "allow-recorder-commands"]
 }

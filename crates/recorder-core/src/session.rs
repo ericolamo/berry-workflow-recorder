@@ -41,6 +41,9 @@ pub struct SegmentNote {
     pub canvas_height: u32,
     pub output_width: u32,
     pub output_height: u32,
+    /// Milliseconds the encoder was open. Older notes leave this at 0.
+    #[serde(default)]
+    pub open_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,17 +116,43 @@ pub fn concat_script(names: &[impl AsRef<str>]) -> Result<String, SessionError> 
     Ok(out)
 }
 
-/// Try every segment first. If that join fails, try again without the last
-/// file, which is the one a crash is most likely to have left unfinished.
+/// Joins to try. A normal save uses only the full list. The shorter list is
+/// crash recovery, and only when the caller has already shown that the tail
+/// file itself is unreadable. A join error is not a reason to drop a good piece.
 pub fn concat_attempts(names: &[String]) -> Vec<Vec<String>> {
+    join_attempts(names, false)
+}
+
+pub fn join_attempts(names: &[String], drop_unreadable_tail: bool) -> Vec<Vec<String>> {
     if names.is_empty() {
         return Vec::new();
     }
     let mut attempts = vec![names.to_vec()];
-    if names.len() > 1 {
+    if drop_unreadable_tail && names.len() > 1 {
         attempts.push(names[..names.len() - 1].to_vec());
     }
     attempts
+}
+
+/// Segment files that were not in the concat that was just published.
+/// Those files stay on disk.
+pub fn segments_not_published<'a>(all: &'a [String], published: &[String]) -> Vec<&'a String> {
+    all.iter()
+        .filter(|name| !published.iter().any(|kept| kept == *name))
+        .collect()
+}
+
+/// A container duration covers the time the segment was open, within slack
+/// for the encoder flushing the last fragment. Unknown open time (`0`) passes.
+pub fn duration_matches_open(open_secs: f64, container_secs: f64) -> bool {
+    if open_secs <= 1.0 {
+        return true;
+    }
+    if container_secs <= 0.0 {
+        return false;
+    }
+    let slack = (open_secs * 0.15).max(2.0);
+    container_secs + slack >= open_secs
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,6 +235,24 @@ pub fn segment_fault(path: &Path) -> Option<SegmentFault> {
     None
 }
 
+/// `open_ms` is how long the encoder was running. A structurally valid file
+/// whose container is much shorter than that was cut off and is not usable.
+pub fn segment_fault_for(path: &Path, open_ms: u64) -> Option<SegmentFault> {
+    if let Some(fault) = segment_fault(path) {
+        return Some(fault);
+    }
+    let open_secs = open_ms as f64 / 1000.0;
+    if open_secs <= 1.0 {
+        return None;
+    }
+    let container = mp4_duration_secs(path).unwrap_or(0.0);
+    if duration_matches_open(open_secs, container) {
+        None
+    } else {
+        Some(SegmentFault::Unfinished)
+    }
+}
+
 /// A playable MP4 has an `ftyp` header and a `moov` or `moof` box.
 /// Bytes inside `mdat` are not searched, so a compressed `moov` string does
 /// not count. A fragmented segment from a hard power-off still counts when
@@ -224,6 +271,7 @@ pub fn mp4_looks_finalized(path: &Path) -> bool {
     if file.read(&mut header).ok() != Some(8) || &header[4..8] != b"ftyp" {
         return false;
     }
+    let mut saw_movie = false;
     let mut pos = 0u64;
     while pos + 8 <= len {
         if file.seek(SeekFrom::Start(pos)).is_err() {
@@ -252,11 +300,16 @@ pub fn mp4_looks_finalized(path: &Path) -> bool {
             return false;
         }
         if kind == *b"moov" || kind == *b"moof" {
-            return true;
+            saw_movie = true;
         }
         pos += size;
     }
-    false
+    // A torn write leaves a header whose size runs past EOF, which already
+    // returned false, or a few leftover bytes that are not a whole box.
+    if pos < len && len - pos >= 8 {
+        return false;
+    }
+    saw_movie
 }
 
 #[cfg(test)]
@@ -716,13 +769,22 @@ mod tests {
     }
 
     #[test]
-    fn concat_retries_without_the_tail_segment() {
+    fn concat_keeps_every_readable_piece() {
         let names = vec!["seg-0001.mp4".into(), "seg-0002.mp4".into()];
         let attempts = concat_attempts(&names);
-        assert_eq!(attempts[0], names);
-        assert_eq!(attempts[1], vec!["seg-0001.mp4".to_string()]);
+        assert_eq!(attempts, vec![names.clone()]);
         assert_eq!(concat_attempts(&["seg-0001.mp4".into()]).len(), 1);
         assert!(concat_attempts(&[]).is_empty());
+        let crash = join_attempts(&names, true);
+        assert_eq!(crash[0], names);
+        assert_eq!(crash[1], vec!["seg-0001.mp4".to_string()]);
+        let left = segments_not_published(&names, &["seg-0001.mp4".into()]);
+        assert_eq!(left, vec![&"seg-0002.mp4".to_string()]);
+        assert!(segments_not_published(&names, &names).is_empty());
+        assert!(duration_matches_open(0.0, 0.0));
+        assert!(duration_matches_open(20.0, 19.0));
+        assert!(!duration_matches_open(20.0, 10.0));
+        assert!(!duration_matches_open(20.0, 0.0));
     }
 
     #[test]
@@ -825,7 +887,7 @@ mod tests {
         cut_bytes.extend_from_slice(&0x0000_1000u32.to_be_bytes());
         cut_bytes.extend_from_slice(b"mdat");
         fs::write(&cut, &cut_bytes).unwrap();
-        assert!(segment_fault(&cut).is_none());
+        assert_eq!(segment_fault(&cut), Some(SegmentFault::Unfinished));
 
         let good = dir.join("done.mp4");
         let mut bytes = iso_box(b"ftyp", b"isom");

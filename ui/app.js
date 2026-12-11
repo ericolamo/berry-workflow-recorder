@@ -36,10 +36,11 @@
   });
 
   function formatBytes(bytes) {
-    if (!bytes) return "0 MB";
+    const text = (key, fallback) => (copy && copy[key]) || fallback;
+    if (!bytes) return text("size.zero", "0 MB");
     const gb = bytes / (1024 * 1024 * 1024);
-    if (gb >= 1) return gb.toFixed(2) + " GB";
-    return Math.max(1, Math.round(bytes / (1024 * 1024))) + " MB";
+    if (gb >= 1) return gb.toFixed(2) + " " + text("size.gb", "GB");
+    return Math.max(1, Math.round(bytes / (1024 * 1024))) + " " + text("size.mb", "MB");
   }
 
   function formatClock(ms) {

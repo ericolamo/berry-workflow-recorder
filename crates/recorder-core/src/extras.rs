@@ -8,6 +8,11 @@ pub fn bytes_needed_to_finish(segment_bytes: u64) -> u64 {
     segment_bytes.saturating_add(segment_bytes / 10)
 }
 
+/// A pad or re-encode writes a second copy beside the originals.
+pub fn bytes_needed_to_reencode(segment_bytes: u64) -> u64 {
+    segment_bytes.saturating_mul(2)
+}
+
 pub fn cloud_sync_hint(path: &Path) -> Option<&'static str> {
     let flat = path.to_string_lossy();
     if flat.contains("iCloud Drive") {
@@ -24,8 +29,35 @@ pub fn cloud_sync_hint(path: &Path) -> Option<&'static str> {
         if text.eq_ignore_ascii_case("Dropbox") {
             return Some("Dropbox");
         }
+        if text.eq_ignore_ascii_case("Mobile Documents") || text.contains("com~apple~CloudDocs") {
+            return Some("iCloud");
+        }
     }
     None
+}
+
+/// macOS Desktop & Documents in iCloud keeps `~/Desktop` as the path and
+/// mirrors it under the ubiquity container.
+pub fn icloud_desktop_and_documents(home: &Path) -> bool {
+    let root = home.join("Library/Mobile Documents/com~apple~CloudDocs");
+    root.join("Desktop").is_dir() || root.join("Documents").is_dir()
+}
+
+pub fn is_app_translocated(path: &Path) -> bool {
+    path.to_string_lossy().contains("AppTranslocation")
+}
+
+/// Kill a recorded pid only when it is still this app's sidecar and the
+/// process start time is the one we wrote down. A reused pid fails this.
+pub fn may_terminate_recorded(
+    image_is_sidecar: bool,
+    recorded_start_ms: u64,
+    live_start_ms: u64,
+) -> bool {
+    if !image_is_sidecar || recorded_start_ms == 0 || live_start_ms == 0 {
+        return false;
+    }
+    recorded_start_ms.abs_diff(live_start_ms) <= 5_000
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,16 +73,33 @@ pub fn merge_notices(saved: &[String], leftover: &[String]) -> RecoveryReport {
     }
 }
 
-pub fn should_quarantine(attempts: u32) -> bool {
-    attempts >= 3
+/// Failed saves stay in place and are retried. Renaming them out of the
+/// retry list hid recordings after the third launch.
+pub fn should_quarantine(_attempts: u32) -> bool {
+    false
 }
 
-/// Keep waiting while the segment file is still growing. Give up after 3 minutes.
-pub fn keep_waiting_for_encoder(previous: u64, current: u64, elapsed: Duration) -> bool {
+pub fn counts_as_save_failure(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    !(lower.contains("disk") || lower.contains("space") || lower.contains("not enough"))
+}
+
+/// Keep waiting while the file is growing, and through a quiet stretch.
+/// One poll that does not grow is not a reason to kill the encoder.
+/// `quiet_for` is how long the size has stayed the same. Give up after 3 minutes total.
+pub fn keep_waiting_for_encoder(
+    previous: u64,
+    current: u64,
+    elapsed: Duration,
+    quiet_for: Duration,
+) -> bool {
     if elapsed >= Duration::from_secs(3 * 60) {
         return false;
     }
-    current > previous
+    if current > previous {
+        return true;
+    }
+    quiet_for < Duration::from_secs(20)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +115,30 @@ pub enum HoldState {
     Running,
     UserPaused,
     SystemHeld,
+}
+
+/// Lock and sleep are separate. Unlock does not clear sleep, and resume
+/// does not clear a lock. Either one keeps capture paused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PowerFlags {
+    pub locked: bool,
+    pub sleeping: bool,
+}
+
+impl PowerFlags {
+    pub fn held(self) -> bool {
+        self.locked || self.sleeping
+    }
+
+    pub fn apply(mut self, event: PowerEvent) -> Self {
+        match event {
+            PowerEvent::Lock => self.locked = true,
+            PowerEvent::Unlock => self.locked = false,
+            PowerEvent::Suspend => self.sleeping = true,
+            PowerEvent::Resume => self.sleeping = false,
+        }
+        self
+    }
 }
 
 pub fn apply_power(state: HoldState, event: PowerEvent) -> HoldState {
@@ -130,7 +203,11 @@ pub fn manifest_body_ok(body: &[u8]) -> bool {
 }
 
 fn trim_ascii(body: &[u8]) -> &[u8] {
-    let start = body.iter().position(|byte| !byte.is_ascii_whitespace()).unwrap_or(body.len());
+    let body = body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body);
+    let start = body
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(body.len());
     &body[start..]
 }
 
@@ -143,6 +220,7 @@ mod tests {
     fn finish_reserves_ten_percent() {
         assert_eq!(bytes_needed_to_finish(1_000), 1_100);
         assert_eq!(bytes_needed_to_finish(0), 0);
+        assert_eq!(bytes_needed_to_reencode(1_000), 2_000);
     }
 
     #[test]
@@ -160,6 +238,22 @@ mod tests {
             Some("Dropbox")
         );
         assert_eq!(cloud_sync_hint(Path::new("/Users/ada/Desktop")), None);
+        assert_eq!(
+            cloud_sync_hint(Path::new(
+                "/Users/ada/Library/Mobile Documents/com~apple~CloudDocs/Desktop"
+            )),
+            Some("iCloud")
+        );
+        assert!(is_app_translocated(Path::new(
+            "/private/var/folders/x/AppTranslocation/ABC/d/Berry Workflow Recorder.app"
+        )));
+        assert!(!is_app_translocated(Path::new(
+            "/Applications/Berry Workflow Recorder.app"
+        )));
+        assert!(may_terminate_recorded(true, 1_000, 1_500));
+        assert!(!may_terminate_recorded(true, 1_000, 20_000));
+        assert!(!may_terminate_recorded(false, 1_000, 1_000));
+        assert!(!may_terminate_recorded(true, 0, 1_000));
     }
 
     #[test]
@@ -171,14 +265,37 @@ mod tests {
         assert_eq!(report.saved.len(), 2);
         assert_eq!(report.leftover, vec!["/sessions/bad".to_string()]);
         assert!(!should_quarantine(2));
-        assert!(should_quarantine(3));
+        assert!(!should_quarantine(3));
+        assert!(!counts_as_save_failure("not enough disk space"));
+        assert!(counts_as_save_failure("could not join the segments"));
     }
 
     #[test]
     fn flush_waits_while_the_file_grows() {
-        assert!(keep_waiting_for_encoder(10, 20, Duration::from_secs(1)));
-        assert!(!keep_waiting_for_encoder(20, 20, Duration::from_secs(1)));
-        assert!(!keep_waiting_for_encoder(10, 40, Duration::from_secs(180)));
+        assert!(keep_waiting_for_encoder(
+            10,
+            20,
+            Duration::from_secs(1),
+            Duration::from_secs(0)
+        ));
+        assert!(keep_waiting_for_encoder(
+            20,
+            20,
+            Duration::from_secs(1),
+            Duration::from_secs(1)
+        ));
+        assert!(!keep_waiting_for_encoder(
+            20,
+            20,
+            Duration::from_secs(30),
+            Duration::from_secs(20)
+        ));
+        assert!(!keep_waiting_for_encoder(
+            10,
+            40,
+            Duration::from_secs(180),
+            Duration::from_secs(0)
+        ));
     }
 
     #[test]
@@ -195,6 +312,15 @@ mod tests {
             apply_power(HoldState::UserPaused, PowerEvent::Unlock),
             HoldState::UserPaused
         );
+        let locked = PowerFlags::default().apply(PowerEvent::Lock);
+        assert!(locked.held());
+        let still_locked = locked.apply(PowerEvent::Resume);
+        assert!(still_locked.locked && !still_locked.sleeping && still_locked.held());
+        let asleep = PowerFlags::default().apply(PowerEvent::Suspend);
+        let still_asleep = asleep.apply(PowerEvent::Unlock);
+        assert!(still_asleep.sleeping && !still_asleep.locked);
+        assert!(!still_locked.apply(PowerEvent::Unlock).held());
+        assert!(!still_asleep.apply(PowerEvent::Resume).held());
         assert!(!stable_long_enough(Duration::from_millis(1999)));
         assert!(stable_long_enough(Duration::from_secs(2)));
     }
@@ -225,5 +351,8 @@ mod tests {
         assert!(!manifest_body_ok(b"<html>no</html>"));
         assert!(!manifest_body_ok(&vec![b'{'; 100 * 1024]));
         assert!(manifest_body_ok(br#"{"version":"0.4"}"#));
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice(br#"{"version":"0.5"}"#);
+        assert!(manifest_body_ok(&bom));
     }
 }

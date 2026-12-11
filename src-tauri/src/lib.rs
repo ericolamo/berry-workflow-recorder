@@ -105,6 +105,18 @@ pub fn run() {
                 })
                 .map_err(|err| -> Box<dyn std::error::Error> { Box::new(err) })?;
             ui::show_main(app.handle());
+            let settings = settings_file::load();
+            if settings.launch_at_login {
+                autostart::set_enabled(true);
+            }
+            if let Ok(exe) = std::env::current_exe() {
+                if recorder_core::is_app_translocated(&exe) {
+                    ui::dialog(
+                        &i18n::t("dialog.translocated.title"),
+                        &i18n::t("dialog.translocated.body"),
+                    );
+                }
+            }
             maybe_leave_cloud_desktop();
             let _ = commands::refresh_monitors();
             Ok(())
@@ -121,18 +133,14 @@ pub fn run() {
                     .try_state::<ui::Shared>()
                     .map(|state| state.allow_exit.load(std::sync::atomic::Ordering::SeqCst))
                     .unwrap_or(false);
-                let hits = SHUTDOWN_HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if hits >= 1 {
-                    if let Some(state) = app.try_state::<ui::Shared>() {
-                        state.allow_exit.store(true, std::sync::atomic::Ordering::SeqCst);
-                    }
+                if allow {
                     return;
                 }
-                if !allow {
-                    api.prevent_exit();
+                api.prevent_exit();
+                if SHUTDOWN_HITS.swap(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                     if let Some(state) = app.try_state::<ui::Shared>() {
                         if let Ok(tx) = state.commands.lock() {
-                            let _ = tx.send(Command::Shutdown);
+                            let _ = tx.send(Command::Quit);
                         }
                     }
                 }
@@ -150,7 +158,12 @@ fn maybe_leave_cloud_desktop() {
         return;
     }
     let desktop = paths::desktop_dir();
-    if recorder_core::cloud_sync_hint(&desktop).is_none() {
+    let cloud = recorder_core::cloud_sync_hint(&desktop).or_else(|| {
+        dirs::home_dir()
+            .filter(|home| recorder_core::icloud_desktop_and_documents(home))
+            .map(|_| "iCloud")
+    });
+    if cloud.is_none() {
         return;
     }
     let folder = paths::data_dir().join("Recordings");

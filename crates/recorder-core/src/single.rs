@@ -18,14 +18,14 @@ pub fn launch_step(
     pid_alive: bool,
     window_found: bool,
 ) -> LaunchStep {
+    let _ = (recorded_pid, pid_alive, window_found);
+    // A failed lock means some process still holds it. Deleting the file and
+    // creating a new one would lock a different inode and start a second copy.
+    // A dead owner has already dropped the lock, so the next try succeeds.
     if got_lock {
-        return LaunchStep::Start;
-    }
-    let holder_alive = recorded_pid.is_some_and(|pid| pid > 0 && pid_alive);
-    if window_found || holder_alive {
-        LaunchStep::ShowAndExit
+        LaunchStep::Start
     } else {
-        LaunchStep::ClearStaleAndRetry
+        LaunchStep::ShowAndExit
     }
 }
 
@@ -46,11 +46,11 @@ mod tests {
         );
         assert_eq!(
             launch_step(false, Some(42), false, false),
-            LaunchStep::ClearStaleAndRetry
+            LaunchStep::ShowAndExit
         );
         assert_eq!(
             launch_step(false, None, false, false),
-            LaunchStep::ClearStaleAndRetry
+            LaunchStep::ShowAndExit
         );
     }
 }

@@ -9,6 +9,12 @@ pub fn log(message: &str) {
         return;
     }
     let line = format!("{} {message}\n", Local::now().format("%Y-%m-%d %H:%M:%S %:z"));
+    let path = paths::log_path();
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.len() > 1024 * 1024 {
+            let _ = fs::rename(&path, path.with_extension("log.1"));
+        }
+    }
     if let Ok(mut file) = OpenOptions::new()
         .create(true)
         .append(true)
