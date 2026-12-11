@@ -1,0 +1,16 @@
+{
+  "identifier": "default",
+  "description": "Local window only. No remote URLs, no shell plugin, no updater.",
+  "windows": [
+    "main",
+    "border-0",
+    "border-1",
+    "border-2",
+    "border-3",
+    "border-4",
+    "border-5",
+    "border-6",
+    "border-7"
+  ],
+  "permissions": ["core:default", "allow-recorder-commands"]
+}

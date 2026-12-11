@@ -1,0 +1,9 @@
+/target
+src-tauri/target
+src-tauri/gen/schemas
+src-tauri/binaries/*
+!src-tauri/binaries/.gitkeep
+src-tauri/resources/ffmpeg-libs/
+**/*.mp4
+.DS_Store
+*.log

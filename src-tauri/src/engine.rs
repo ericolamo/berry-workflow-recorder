@@ -1,0 +1,1578 @@
+//! Recording worker. The UI thread only sends commands; this thread owns FFmpeg
+//! and the capture loop so the menu never blocks on a multi-gigabyte join.
+
+use crate::capture::{all_failed_or_black, Desktop};
+use crate::commands;
+use crate::live::{self, BorderRect};
+use crate::logutil::log;
+use crate::model::{Command, Phase};
+use crate::paths;
+use crate::settings_file;
+use crate::ui;
+use chrono::Local;
+use recorder_core::{
+    apply_power, bytes_needed_to_finish, concat_args, concat_attempts, concat_pad_script_args,
+    concat_script, decide_recovery,
+    deliver_recording, displays_changed, duration_is_acceptable, duration_probe_args,
+    encode_segment_args, estimate_8h_bytes, estimate_bytes, fallback_folders, ffmpeg_error_summary,
+    handles_changed, keep_waiting_for_encoder, merge_notices, pace_is_behind, stable_long_enough,
+    included_inputs, join_batches, join_plan, layout_monitors, list_segment_names,
+    mp4_looks_finalized, normalize_segment_args, pad_filter_graph,
+    parse_media_duration, probe_args, read_manifest, read_published_marker, recording_file,
+    reencode_scale_args,
+    refresh_needed, remove_session_dir, render_frame, resolve_ffmpeg, scaled_output, segment_fault,
+    segment_name, should_quarantine, unique_session_name, utc_session_id, wall_from_offset,
+    write_manifest, write_published_marker, Delivery, EncodeSettings, FolderRole, Fps, HoldState,
+    PowerEvent,
+    FramePixels, JoinPlan, JoinedFile, Layout, Manifest, MonitorRecord, OutputLimits,
+    RecoveryAction, RecoveryInput, SegmentFault, SegmentNote, SegmentReadability, StdPlacement,
+    JOINED_FILE_NAME, JOIN_BATCH, PLACEHOLDER_EDGE, SEGMENT_DURATION,
+};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command as Proc, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
+use tauri::AppHandle;
+
+enum Outcome {
+    Placed(Delivery),
+    Empty,
+    Failed {
+        message: String,
+        leftover: Option<PathBuf>,
+    },
+}
+
+struct SegmentProc {
+    child: Child,
+    name: String,
+    path: PathBuf,
+    started: Instant,
+}
+
+struct Active {
+    desktop: Desktop,
+    layout: Layout,
+    dir: PathBuf,
+    manifest: Manifest,
+    next_index: u32,
+    segment: Option<SegmentProc>,
+    next_frame: Instant,
+    frame_interval: Duration,
+    encode: EncodeSettings,
+    elapsed: Duration,
+    stretch: Option<Instant>,
+    bytes_per_frame: u64,
+    save_dir: PathBuf,
+    filename_pattern: String,
+    computer: String,
+    border: bool,
+    border_rects: Vec<BorderRect>,
+    excluded: Vec<String>,
+    last_list: Vec<recorder_core::DisplayDesc>,
+    resolution: recorder_core::Resolution,
+    black_streak: u32,
+    rebound_for_black: bool,
+    placeholder: bool,
+    paused: bool,
+    system_held: bool,
+    pending_since: Option<Instant>,
+    frames_sent: u32,
+    single_fail: u32,
+    last_perm: Instant,
+}
+
+pub fn run(app: AppHandle, rx: Receiver<Command>) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_inner(&app, rx);
+    }));
+    if result.is_err() {
+        log("recorder thread panicked");
+        post(
+            &app,
+            Note::Info {
+                title: crate::i18n::t("dialog.panic.title"),
+                body: crate::i18n::t("dialog.panic.body"),
+            },
+        );
+        post(&app, Note::Exit);
+    }
+}
+
+fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
+    let ffmpeg = match locate_ffmpeg() {
+        Some(path) => path,
+        None => {
+            post(
+                app,
+                Note::Info {
+                    title: crate::i18n::t("dialog.encoder.title"),
+                    body: crate::i18n::t("dialog.encoder.body"),
+                },
+            );
+            wait_until_quit(app, rx);
+            return;
+        }
+    };
+    log(&format!("encoder {}", ffmpeg.display()));
+    recover_all(app, &ffmpeg);
+
+    let mut active: Option<Active> = None;
+
+    loop {
+        let command = if active.is_some() {
+            let wait = active
+                .as_ref()
+                .map(|session| {
+                    let until_frame = if session.segment.is_some() {
+                        session.next_frame.saturating_duration_since(Instant::now())
+                    } else {
+                        Duration::from_secs(60)
+                    };
+                    until_frame.min(Duration::from_secs(1))
+                })
+                .unwrap_or(Duration::from_secs(1));
+            match rx.recv_timeout(wait) {
+                Ok(command) => Some(command),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(command) => Some(command),
+                Err(_) => break,
+            }
+        };
+
+        match command {
+            Some(Command::Start) if active.is_none() => match Active::start(&ffmpeg) {
+                Ok(session) => {
+                    session.sync_live(Phase::Recording);
+                    active = Some(session);
+                    post(app, Note::Phase(Phase::Recording));
+                }
+                Err(message) => post(
+                    app,
+                    Note::Info {
+                        title: crate::i18n::t("dialog.startFail"),
+                        body: message,
+                    },
+                ),
+            },
+            Some(Command::Pause) => {
+                if let Some(session) = active.as_mut() {
+                    session.paused = true;
+                    session.fold_elapsed();
+                    if let Err(message) = session.close_segment() {
+                        log(&format!("pause close: {message}"));
+                    }
+                    session.sync_live(Phase::Paused);
+                    post(app, Note::Phase(Phase::Paused));
+                }
+            }
+            Some(Command::Resume) => {
+                let resume_error = if let Some(session) = active.as_mut() {
+                    session.paused = false;
+                    if session.poll_displays(&ffmpeg).unwrap_or(false) {
+                        post(app, Note::Live);
+                    }
+                    if session.segment.is_none() {
+                        match session.open_and_write(&ffmpeg) {
+                            Ok(()) => {
+                                session.stretch = Some(Instant::now());
+                                session.next_frame = Instant::now() + session.frame_interval;
+                                session.sync_live(Phase::Recording);
+                                post(app, Note::Phase(Phase::Recording));
+                                None
+                            }
+                            Err(message) => Some((session.dir.clone(), message)),
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((dir, message)) = resume_error {
+                    let (save_dir, pattern, computer) = active
+                        .as_ref()
+                        .map(|session| {
+                            (
+                                session.save_dir.clone(),
+                                session.filename_pattern.clone(),
+                                session.computer.clone(),
+                            )
+                        })
+                        .unwrap_or_else(current_target);
+                    active = None;
+                    finish_and_report(app, &ffmpeg, &dir, &save_dir, &pattern, &computer, &message);
+                }
+            }
+            Some(Command::Stop) => {
+                if let Some(mut session) = active.take() {
+                    session.fold_elapsed();
+                    session.sync_live(Phase::Saving);
+                    post(app, Note::Phase(Phase::Saving));
+                    if let Err(message) = session.close_segment() {
+                        log(&format!("stop close: {message}"));
+                    }
+                    let dir = session.dir.clone();
+                    let save_dir = session.save_dir.clone();
+                    let pattern = session.filename_pattern.clone();
+                    let computer = session.computer.clone();
+                    drop(session);
+                    finish_and_report(app, &ffmpeg, &dir, &save_dir, &pattern, &computer, "");
+                }
+            }
+            Some(Command::Recover) if active.is_none() => {
+                post(app, Note::Phase(Phase::Saving));
+                if !recover_all(app, &ffmpeg) {
+                    post(app, Note::Phase(Phase::Idle));
+                }
+            }
+            Some(Command::Shutdown) => {
+                if let Some(mut session) = active.take() {
+                    session.fold_elapsed();
+                    let _ = session.close_segment();
+                }
+                post(app, Note::Exit);
+                break;
+            }
+            Some(Command::Quit) => {
+                if let Some(mut session) = active.take() {
+                    session.fold_elapsed();
+                    session.sync_live(Phase::Saving);
+                    post(app, Note::Phase(Phase::Saving));
+                    if let Err(message) = session.close_segment() {
+                        log(&format!("quit close: {message}"));
+                    }
+                    let dir = session.dir.clone();
+                    let save_dir = session.save_dir.clone();
+                    let pattern = session.filename_pattern.clone();
+                    let computer = session.computer.clone();
+                    drop(session);
+                    finish_and_report(app, &ffmpeg, &dir, &save_dir, &pattern, &computer, "");
+                }
+                post(app, Note::Exit);
+                break;
+            }
+            None => {
+                let failure =                     if let Some(session) = active.as_mut() {
+                    if session.last_perm.elapsed() >= Duration::from_secs(30) {
+                        session.last_perm = Instant::now();
+                        if !crate::permission::screen_recording_allowed() {
+                            let _ = session.close_segment();
+                            session.paused = true;
+                            session.sync_live(Phase::Paused);
+                            post(
+                                app,
+                                Note::Info {
+                                    title: crate::i18n::t("dialog.permission.title"),
+                                    body: crate::i18n::t("dialog.permission.body"),
+                                },
+                            );
+                        }
+                    }
+                    match session.poll_displays(&ffmpeg) {
+                        Ok(true) => post(app, Note::Live),
+                        Ok(false) => {}
+                        Err(message) => log(&format!("displays: {message}")),
+                    }
+                    if session.segment.is_none() || Instant::now() < session.next_frame {
+                        None
+                    } else {
+                    match session.write_frame() {
+                        Err(message) => {
+                            log(&format!("frame: {message}"));
+                            let _ = session.close_segment();
+                            Some((
+                                session.dir.clone(),
+                                format!(
+                                    "Recording stopped because the encoder closed early. {message}"
+                                ),
+                            ))
+                        }
+                        Ok(())
+                            if session.segment.as_ref().is_some_and(|segment| {
+                                segment.started.elapsed() >= SEGMENT_DURATION
+                            }) =>
+                        {
+                            if let Err(message) = session.close_segment() {
+                                log(&format!("rotate close: {message}"));
+                            }
+                            if let Err(message) = session.open_and_write(&ffmpeg) {
+                                Some((session.dir.clone(), message))
+                            } else {
+                                session.next_frame = Instant::now() + session.frame_interval;
+                                None
+                            }
+                        }
+                        Ok(()) => {
+                            session.next_frame += session.frame_interval;
+                            if session.next_frame < Instant::now() {
+                                session.next_frame = Instant::now() + session.frame_interval;
+                            }
+                            None
+                        }
+                    }
+                    }
+                } else {
+                    None
+                };
+                if let Some((dir, message)) = failure {
+                    let (save_dir, pattern, computer) = active
+                        .as_ref()
+                        .map(|session| {
+                            (
+                                session.save_dir.clone(),
+                                session.filename_pattern.clone(),
+                                session.computer.clone(),
+                            )
+                        })
+                        .unwrap_or_else(current_target);
+                    active = None;
+                    finish_and_report(app, &ffmpeg, &dir, &save_dir, &pattern, &computer, &message);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn wait_until_quit(app: &AppHandle, rx: Receiver<Command>) {
+    while let Ok(command) = rx.recv() {
+        if matches!(command, Command::Quit) {
+            post(app, Note::Exit);
+            break;
+        }
+        post(
+            app,
+            Note::Info {
+                title: crate::i18n::t("dialog.encoder.title"),
+                body: crate::i18n::t("dialog.encoder.short"),
+            },
+        );
+    }
+}
+
+fn locate_ffmpeg() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries");
+    let explicit = std::env::var_os("FFMPEG_PATH").map(PathBuf::from);
+    resolve_ffmpeg(
+        &exe,
+        env!("RECORDER_TARGET_TRIPLE"),
+        Some(&dev),
+        explicit.as_deref(),
+    )
+}
+
+fn current_target() -> (PathBuf, String, String) {
+    commands::recording_target()
+}
+
+fn finish_and_report(
+    app: &AppHandle,
+    ffmpeg: &Path,
+    dir: &Path,
+    save_dir: &Path,
+    pattern: &str,
+    computer: &str,
+    prefix: &str,
+) {
+    match finish_directory(ffmpeg, dir, save_dir, pattern, computer) {
+        Outcome::Placed(delivery) => announce(app, delivery, save_dir, prefix),
+        Outcome::Empty => {
+            let body = if prefix.is_empty() {
+                "No frames were saved.".into()
+            } else {
+                format!("{prefix}\n\nNo frames were saved.")
+            };
+            post(
+                app,
+                Note::Finished {
+                    path: None,
+                    title: crate::i18n::t("dialog.nothing.title"),
+                    body,
+                    can_retry: false,
+                },
+            );
+        }
+        Outcome::Failed { message, leftover } => {
+            let body = if prefix.is_empty() {
+                message
+            } else {
+                format!("{prefix}\n\n{message}")
+            };
+            post(
+                app,
+                Note::Finished {
+                    path: leftover.clone(),
+                    title: crate::i18n::t("dialog.saveFail.title"),
+                    body,
+                    can_retry: leftover.is_some(),
+                },
+            );
+        }
+    }
+}
+
+fn translated_delivery(delivery: &Delivery, chosen: &Path) -> (String, String) {
+    let path = delivery.path.display().to_string();
+    let chosen = chosen.display().to_string();
+    let protection = if delivery.refused.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{}", crate::i18n::t("dialog.protection"))
+    };
+    match delivery.role {
+        Some(FolderRole::Chosen) => (
+            crate::i18n::t("dialog.saved.title"),
+            crate::i18n::fill("dialog.saved.body", &[("path", &path)]),
+        ),
+        Some(_) => (
+            crate::i18n::t("dialog.savedOther.title"),
+            format!(
+                "{}{protection}",
+                crate::i18n::fill(
+                    "dialog.savedOther.body",
+                    &[("chosen", &chosen), ("path", &path)]
+                )
+            ),
+        ),
+        None => (
+            crate::i18n::t("dialog.savedApp.title"),
+            format!(
+                "{}{protection}",
+                crate::i18n::fill(
+                    "dialog.savedApp.body",
+                    &[("chosen", &chosen), ("path", &path)]
+                )
+            ),
+        ),
+    }
+}
+
+fn announce(app: &AppHandle, delivery: Delivery, chosen: &Path, prefix: &str) {
+    let (title, mut body) = translated_delivery(&delivery, chosen);
+    if !prefix.is_empty() {
+        body = format!("{prefix}\n\n{body}");
+    }
+    let kept = delivery.kept_in_session();
+    post(
+        app,
+        Note::Finished {
+            path: Some(delivery.path),
+            title,
+            body,
+            can_retry: kept,
+        },
+    );
+}
+
+fn recover_all(app: &AppHandle, ffmpeg: &Path) -> bool {
+    let root = paths::sessions_dir();
+    let Ok(entries) = fs::read_dir(&root) else {
+        return false;
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    dirs.retain(|path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| !name.starts_with("failed-"))
+            .unwrap_or(false)
+    });
+    dirs.sort();
+    if dirs.is_empty() {
+        return false;
+    }
+    post(app, Note::Phase(Phase::Saving));
+    let mut saved = Vec::new();
+    let mut leftover = Vec::new();
+    for dir in dirs {
+        let (save_dir, pattern, computer) = current_target();
+        match finish_directory(ffmpeg, &dir, &save_dir, &pattern, &computer) {
+            Outcome::Placed(delivery) => saved.push(delivery.path.display().to_string()),
+            Outcome::Empty => {}
+            Outcome::Failed { .. } => {
+                let attempts = bump_attempts(&dir);
+                if should_quarantine(attempts) {
+                    if let Some(parked) = quarantine_session(&dir) {
+                        leftover.push(parked.display().to_string());
+                    }
+                } else {
+                    leftover.push(dir.display().to_string());
+                }
+            }
+        }
+    }
+    let report = merge_notices(&saved, &leftover);
+    if report.saved.is_empty() && report.leftover.is_empty() {
+        post(app, Note::Phase(Phase::Idle));
+        return false;
+    }
+    let mut lines = Vec::new();
+    for path in &report.saved {
+        lines.push(crate::i18n::fill("dialog.recover.saved", &[("path", path)]));
+    }
+    for path in &report.leftover {
+        lines.push(crate::i18n::fill("dialog.recover.left", &[("path", path)]));
+    }
+    post(
+        app,
+        Note::Finished {
+            path: report.saved.first().map(PathBuf::from),
+            title: crate::i18n::t("dialog.recover.title"),
+            body: lines.join("\n"),
+            can_retry: !report.leftover.is_empty(),
+        },
+    );
+    true
+}
+
+fn bump_attempts(dir: &Path) -> u32 {
+    let path = dir.join("attempts.txt");
+    let current = fs::read_to_string(&path).ok().and_then(|text| text.trim().parse().ok()).unwrap_or(0);
+    let next = current + 1;
+    let _ = fs::write(path, next.to_string());
+    next
+}
+
+fn quarantine_session(dir: &Path) -> Option<PathBuf> {
+    let name = dir.file_name()?.to_string_lossy();
+    let dest = dir.parent()?.join(format!("failed-{name}"));
+    fs::rename(dir, &dest).ok()?;
+    Some(dest)
+}
+
+fn finish_directory(
+    ffmpeg: &Path,
+    dir: &Path,
+    save_dir: &Path,
+    pattern: &str,
+    computer: &str,
+) -> Outcome {
+    let marker = read_published_marker(dir).ok().flatten();
+    let published_dest_exists = marker.as_ref().map(|path| path.is_file());
+    let joined_path = dir.join(JOINED_FILE_NAME);
+    let joined_present = joined_path.is_file();
+    let names = segment_names(dir);
+    let segments: Vec<SegmentReadability> = names
+        .iter()
+        .map(|name| SegmentReadability {
+            name: name.clone(),
+            readable: segment_fault(&dir.join(name)).is_none(),
+        })
+        .collect();
+    let input = RecoveryInput {
+        published_dest_exists,
+        joined: JoinedFile {
+            present: joined_present,
+            readable: joined_present && mp4_looks_finalized(&joined_path),
+        },
+        segments,
+    };
+    match decide_recovery(&input) {
+        RecoveryAction::DiscardSession => {
+            let _ = remove_session_dir(dir);
+            Outcome::Empty
+        }
+        RecoveryAction::PublishJoined => {
+            if joined_duration_ok(ffmpeg, dir, &names) {
+                publish(dir, save_dir, pattern, computer)
+            } else {
+                let _ = fs::remove_file(&joined_path);
+                if joined_path.is_file() {
+                    Outcome::Failed {
+                        message: "could not join the segments. the previous file did not check out"
+                            .into(),
+                        leftover: Some(joined_path),
+                    }
+                } else {
+                    finish_directory(ffmpeg, dir, save_dir, pattern, computer)
+                }
+            }
+        }
+        RecoveryAction::Concat(names) => {
+            let mut last_error = String::from("could not join the segments");
+            for attempt in concat_attempts(&names) {
+                match concat_segments(ffmpeg, dir, &attempt) {
+                    Ok(()) => return publish(dir, save_dir, pattern, computer),
+                    Err(err) => last_error = err,
+                }
+            }
+            Outcome::Failed {
+                message: format!(
+                    "{last_error}\n\nThe pieces are still in {} and this app will try again the next time you open it.",
+                    dir.display()
+                ),
+                leftover: if joined_path.is_file() {
+                    Some(joined_path.clone())
+                } else {
+                    None
+                },
+            }
+        }
+    }
+}
+
+fn concat_segments(ffmpeg: &Path, dir: &Path, names: &[String]) -> Result<(), String> {
+    let joined = dir.join(JOINED_FILE_NAME);
+    let segment_bytes: u64 = names.iter().filter_map(|name| fs::metadata(dir.join(name)).ok()).map(|meta| meta.len()).sum();
+    let needed = bytes_needed_to_finish(segment_bytes);
+    if let Some(free) = crate::disk::free_bytes(dir) {
+        if free < needed {
+            return Err(crate::i18n::fill(
+                "dialog.disk.body",
+                &[
+                    ("folder", &dir.display().to_string()),
+                    ("gb", &format_gb(needed)),
+                ],
+            ));
+        }
+    }
+    let _ = fs::remove_file(&joined);
+    let mut usable = Vec::new();
+    for name in names {
+        let path = dir.join(name);
+        if let Some(fault) = segment_fault(&path) {
+            log(&format!("skipping {name}: {}", fault_label(fault)));
+            continue;
+        }
+        match run_ffmpeg(ffmpeg, &probe_args(&path)) {
+            Ok(_) => usable.push(name.clone()),
+            Err(err) => log(&format!("skipping {name}: {err}")),
+        }
+    }
+    if usable.is_empty() {
+        return Err("could not join the segments. no piece could be read".into());
+    }
+    let sizes = segment_output_sizes(dir, &usable);
+    let dims: Vec<(u32, u32)> = sizes.iter().map(|(_, w, h)| (*w, *h)).collect();
+    let durations: Vec<f64> = usable
+        .iter()
+        .filter_map(|name| media_duration(ffmpeg, &dir.join(name)))
+        .collect();
+    let settings = EncodeSettings::production();
+    let mut errors = Vec::new();
+    if matches!(join_plan(&dims), JoinPlan::Copy) {
+            match copy_concat(ffmpeg, dir, &usable, &joined) {
+            Ok(()) => {
+                return accept_join(ffmpeg, &joined, &durations);
+            }
+            Err(err) => errors.push(err),
+        }
+        let (width, height) = dims.first().copied().unwrap_or((2, 2));
+        let paths: Vec<PathBuf> = usable.iter().map(|name| dir.join(name)).collect();
+        match reencode_then_copy(ffmpeg, dir, &paths, &joined, width, height, &settings) {
+            Ok(()) => return accept_join(ffmpeg, &joined, &durations),
+            Err(err) => errors.push(err),
+        }
+    }
+    if let JoinPlan::Pad { width, height } = join_plan(&dims) {
+        log(&format!("joining {} segments onto a {width}x{height} canvas", usable.len()));
+        let paths: Vec<PathBuf> = usable.iter().map(|name| dir.join(name)).collect();
+        match pad_concat(ffmpeg, dir, &paths, &joined, width, height, &settings) {
+            Ok(()) => return accept_join(ffmpeg, &joined, &durations),
+            Err(err) => errors.push(err),
+        }
+        log("full graph failed; joining in batches");
+        match batch_concat(ffmpeg, dir, &paths, &joined, width, height, &settings) {
+            Ok(()) => return accept_join(ffmpeg, &joined, &durations),
+            Err(err) => errors.push(err),
+        }
+        log("batch join failed; re-encoding each piece");
+        match normalize_concat(ffmpeg, dir, &paths, &joined, width, height, &settings) {
+            Ok(()) => return accept_join(ffmpeg, &joined, &durations),
+            Err(err) => errors.push(err),
+        }
+    }
+    let _ = fs::remove_file(&joined);
+    Err(errors
+        .pop()
+        .unwrap_or_else(|| "could not join the segments".into()))
+}
+
+fn fault_label(fault: SegmentFault) -> &'static str {
+    match fault {
+        SegmentFault::Missing => "missing",
+        SegmentFault::Empty => "empty",
+        SegmentFault::Unfinished => "unfinished",
+        SegmentFault::NoVideo => "no video",
+    }
+}
+
+fn accept_join(ffmpeg: &Path, joined: &Path, durations: &[f64]) -> Result<(), String> {
+    let output = media_duration(ffmpeg, joined).unwrap_or(0.0);
+    if mp4_looks_finalized(joined) && duration_is_acceptable(output, durations) {
+        return Ok(());
+    }
+    let _ = fs::remove_file(joined);
+    Err(format!(
+        "could not join the segments. the joined file did not match the pieces ({output:.1}s)"
+    ))
+}
+
+fn joined_duration_ok(ffmpeg: &Path, dir: &Path, names: &[String]) -> bool {
+    let joined = dir.join(JOINED_FILE_NAME);
+    if !mp4_looks_finalized(&joined) {
+        return false;
+    }
+    let output = media_duration(ffmpeg, &joined).unwrap_or(0.0);
+    let parts: Vec<f64> = names
+        .iter()
+        .filter(|name| segment_fault(&dir.join(name)).is_none())
+        .filter_map(|name| media_duration(ffmpeg, &dir.join(name)))
+        .collect();
+    duration_is_acceptable(output, &parts)
+}
+
+fn copy_concat(ffmpeg: &Path, dir: &Path, names: &[String], joined: &Path) -> Result<(), String> {
+    let script = concat_script(names).map_err(|err| err.to_string())?;
+    let list = dir.join("concat.txt");
+    fs::write(&list, script).map_err(|err| err.to_string())?;
+    run_ffmpeg(ffmpeg, &concat_args(&list, joined))?;
+    if mp4_looks_finalized(joined) {
+        Ok(())
+    } else {
+        Err("could not join the segments. the copy did not finish".into())
+    }
+}
+
+fn pad_concat(
+    ffmpeg: &Path,
+    dir: &Path,
+    inputs: &[PathBuf],
+    joined: &Path,
+    width: u32,
+    height: u32,
+    settings: &EncodeSettings,
+) -> Result<(), String> {
+    let script_path = dir.join("filter-graph.txt");
+    fs::write(&script_path, pad_filter_graph(inputs.len(), width, height))
+        .map_err(|err| err.to_string())?;
+    let args = concat_pad_script_args(&script_path, inputs, joined, settings);
+    run_ffmpeg(ffmpeg, &args)?;
+    if mp4_looks_finalized(joined) {
+        Ok(())
+    } else {
+        Err("could not join the segments. the padded file did not finish".into())
+    }
+}
+
+fn batch_concat(
+    ffmpeg: &Path,
+    dir: &Path,
+    inputs: &[PathBuf],
+    joined: &Path,
+    width: u32,
+    height: u32,
+    settings: &EncodeSettings,
+) -> Result<(), String> {
+    let batches = join_batches(inputs, JOIN_BATCH);
+    if batches.len() <= 1 {
+        return Err("could not join the segments. nothing to batch".into());
+    }
+    let mut parts = Vec::new();
+    for (index, batch) in batches.iter().enumerate() {
+        let part = dir.join(format!("batch-{index:02}.mp4"));
+        let _ = fs::remove_file(&part);
+        pad_concat(ffmpeg, dir, batch, &part, width, height, settings)?;
+        parts.push(part);
+    }
+    let names: Vec<String> = parts
+        .iter()
+        .filter_map(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+        .collect();
+    copy_concat(ffmpeg, dir, &names, joined)
+}
+
+fn reencode_then_copy(
+    ffmpeg: &Path,
+    dir: &Path,
+    inputs: &[PathBuf],
+    joined: &Path,
+    width: u32,
+    height: u32,
+    settings: &EncodeSettings,
+) -> Result<(), String> {
+    let mut names = Vec::new();
+    for (index, input) in inputs.iter().enumerate() {
+        let name = format!("same-{index:04}.mp4");
+        let output = dir.join(&name);
+        let _ = fs::remove_file(&output);
+        match run_ffmpeg(
+            ffmpeg,
+            &reencode_scale_args(input, &output, width, height, settings),
+        ) {
+            Ok(()) if mp4_looks_finalized(&output) => names.push(name),
+            _ => log(&format!("skipping a piece that did not re-encode: {}", input.display())),
+        }
+    }
+    if names.is_empty() {
+        return Err("could not join the segments. no piece could be re-encoded".into());
+    }
+    copy_concat(ffmpeg, dir, &names, joined)
+}
+
+fn normalize_concat(
+    ffmpeg: &Path,
+    dir: &Path,
+    inputs: &[PathBuf],
+    joined: &Path,
+    width: u32,
+    height: u32,
+    settings: &EncodeSettings,
+) -> Result<(), String> {
+    let mut names = Vec::new();
+    for (index, input) in inputs.iter().enumerate() {
+        let name = format!("norm-{index:04}.mp4");
+        let output = dir.join(&name);
+        let _ = fs::remove_file(&output);
+        match run_ffmpeg(
+            ffmpeg,
+            &normalize_segment_args(input, &output, width, height, settings),
+        ) {
+            Ok(()) if mp4_looks_finalized(&output) => names.push(name),
+            Ok(()) => log(&format!("skipping a piece that did not normalize: {}", input.display())),
+            Err(err) => log(&format!("skipping {}: {err}", input.display())),
+        }
+    }
+    if names.is_empty() {
+        return Err("could not join the segments. no piece could be re-encoded".into());
+    }
+    copy_concat(ffmpeg, dir, &names, joined)
+}
+
+fn media_duration(ffmpeg: &Path, path: &Path) -> Option<f64> {
+    let output = Proc::new(ffmpeg)
+        .args(duration_probe_args(path))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .ok()?;
+    parse_media_duration(&String::from_utf8_lossy(&output.stderr))
+}
+
+fn run_ffmpeg(ffmpeg: &Path, args: &[String]) -> Result<(), String> {
+    let mut command = Proc::new(ffmpeg);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let child = command
+        .spawn()
+        .map_err(|err| format!("could not run the encoder: {err}"))?;
+    let pid = child.id();
+    crate::instance::track_child(pid);
+    let output = child
+        .wait_with_output()
+        .map_err(|err| format!("could not run the encoder: {err}"))?;
+    crate::instance::forget_child(pid);
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(format!(
+        "could not join the segments. {}",
+        ffmpeg_error_summary(&stderr)
+    ))
+}
+
+fn format_gb(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+}
+
+fn publish(dir: &Path, save_dir: &Path, pattern: &str, computer: &str) -> Outcome {
+    let joined = dir.join(JOINED_FILE_NAME);
+    let manifest = read_manifest(&dir.join("manifest.json")).ok();
+    let when = manifest
+        .as_ref()
+        .filter(|item| item.started_unix_ms > 0)
+        .map(|item| wall_from_offset(item.started_unix_ms as i64, item.utc_offset_secs))
+        .unwrap_or_else(|| Local::now().naive_local());
+    let folders = fallback_folders(
+        save_dir.to_path_buf(),
+        paths::videos_dir(),
+        paths::documents_dir(),
+    );
+    for folder in &folders {
+        log(&format!("save candidate {}", folder.path.display()));
+    }
+    let mut io = StdPlacement;
+    match deliver_recording(
+        &joined,
+        &folders,
+        |folder| {
+            recording_file(folder, pattern, when, computer, |path| path.exists())
+                .map_err(|err| err.message)
+        },
+        &mut io,
+    ) {
+        Ok(delivery) => {
+            if delivery.role.is_some() {
+                if let Err(err) = write_published_marker(dir, &delivery.path) {
+                    log(&format!("published marker: {err}"));
+                }
+                if let Err(err) = remove_session_dir(dir) {
+                    log(&format!("session cleanup: {err}"));
+                }
+            } else {
+                log(&format!(
+                    "save refused; recording remains at {}",
+                    delivery.path.display()
+                ));
+            }
+            Outcome::Placed(delivery)
+        }
+        Err(message) => Outcome::Failed {
+            message: format!(
+                "Could not name the recording ({message}). The joined file is still in {}.",
+                joined.display()
+            ),
+            leftover: if joined.is_file() { Some(joined) } else { None },
+        },
+    }
+}
+
+fn segment_output_sizes(dir: &Path, names: &[String]) -> Vec<(String, u32, u32)> {
+    let manifest = read_manifest(&dir.join("manifest.json")).ok();
+    names
+        .iter()
+        .map(|name| {
+            if let Some(note) = manifest
+                .as_ref()
+                .and_then(|manifest| manifest.segments.iter().find(|note| note.name == *name))
+            {
+                return (name.clone(), note.output_width, note.output_height);
+            }
+            let fallback = manifest.as_ref().map(|manifest| {
+                (manifest.output_width.max(2), manifest.output_height.max(2))
+            });
+            let (width, height) = fallback.unwrap_or((2, 2));
+            (name.clone(), width, height)
+        })
+        .collect()
+}
+
+fn segment_names(dir: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let names = entries.filter_map(|entry| {
+        entry
+            .ok()
+            .and_then(|entry| entry.file_name().into_string().ok())
+    });
+    list_segment_names(names)
+}
+
+impl Active {
+    fn start(ffmpeg: &Path) -> Result<Self, String> {
+        let settings = settings_file::load();
+        let mut desktop = Desktop::open()?;
+        if desktop.descriptions().is_empty() {
+            return Err(crate::i18n::t("dialog.noDisplays"));
+        }
+        let needed = bytes_needed_to_finish(estimate_8h_bytes(
+            settings.fps,
+            settings.resolution,
+            1920,
+            1080,
+        ));
+        if let Some(free) = crate::disk::free_bytes(&paths::sessions_dir()) {
+            if free < needed {
+                return Err(crate::i18n::fill(
+                    "dialog.disk.body",
+                    &[
+                        ("folder", &paths::sessions_dir().display().to_string()),
+                        ("gb", &format_gb(needed)),
+                    ],
+                ));
+            }
+        }
+        live::set_monitors(included_inputs(desktop.descriptions(), &[]));
+        desktop.exclude(&settings.excluded_monitors);
+        if desktop.inputs().is_empty() {
+            return Err(crate::i18n::t("dialog.excluded"));
+        }
+        let mut layout = layout_monitors(
+            desktop.inputs(),
+            OutputLimits {
+                max_width: 16_384,
+                max_height: 16_384,
+            },
+        )
+        .map_err(|err| err.to_string())?;
+        let (output_w, output_h) = scaled_output(
+            layout.canvas_width,
+            layout.canvas_height,
+            settings.resolution,
+        );
+        layout.output_width = output_w;
+        layout.output_height = output_h;
+        for monitor in &layout.monitors {
+            log(&format!(
+                "display {} at {},{} {}x{}",
+                monitor.id, monitor.canvas_x, monitor.canvas_y, monitor.width, monitor.height
+            ));
+        }
+        log(&format!(
+            "canvas {}x{} encoded {}x{} at {}",
+            layout.canvas_width,
+            layout.canvas_height,
+            layout.output_width,
+            layout.output_height,
+            settings.fps.framerate_token()
+        ));
+        let now = Local::now();
+        let unix_ms = now.timestamp_millis();
+        let offset = now.offset().local_minus_utc();
+        let when = now.naive_local();
+        let root = paths::sessions_dir();
+        fs::create_dir_all(&root).map_err(|err| err.to_string())?;
+        let id = unique_session_name(&utc_session_id(unix_ms), |name| root.join(name).exists());
+        let dir = root.join(&id);
+        fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+        let manifest = Manifest {
+            version: 1,
+            id: id.clone(),
+            started_local: when.format("%Y-%m-%d %H:%M:%S").to_string(),
+            canvas_width: layout.canvas_width,
+            canvas_height: layout.canvas_height,
+            output_width: layout.output_width,
+            output_height: layout.output_height,
+            monitors: layout
+                .monitors
+                .iter()
+                .map(|monitor| MonitorRecord {
+                    id: monitor.id.clone(),
+                    canvas_x: monitor.canvas_x,
+                    canvas_y: monitor.canvas_y,
+                    width: monitor.width,
+                    height: monitor.height,
+                })
+                .collect(),
+            completed_segments: Vec::new(),
+            segments: Vec::new(),
+            started_unix_ms: u64::try_from(unix_ms).unwrap_or(0),
+            utc_offset_secs: offset,
+        };
+        write_manifest(&dir.join("manifest.json"), &manifest).map_err(|err| err.to_string())?;
+        let frame_interval = Duration::from_secs_f64(settings.fps.interval_secs());
+        let bytes_per_frame = estimate_bytes(
+            Fps::One,
+            settings.resolution,
+            layout.canvas_width,
+            layout.canvas_height,
+            Duration::from_secs(1),
+        );
+        let border_rects = desktop
+            .inputs()
+            .iter()
+            .map(|monitor| BorderRect {
+                x: recorder_core::border_dip(
+                    monitor.origin_x,
+                    monitor.pixel_width,
+                    monitor.origin_width,
+                ),
+                y: recorder_core::border_dip(
+                    monitor.origin_y,
+                    monitor.pixel_height,
+                    monitor.origin_height,
+                ),
+                w: recorder_core::border_dip(
+                    monitor.origin_width as i32,
+                    monitor.pixel_width,
+                    monitor.origin_width,
+                )
+                .max(1) as u32,
+                h: recorder_core::border_dip(
+                    monitor.origin_height as i32,
+                    monitor.pixel_height,
+                    monitor.origin_height,
+                )
+                .max(1) as u32,
+            })
+            .collect();
+        let last_list = Desktop::list().unwrap_or_else(|_| desktop.descriptions().to_vec());
+        let mut session = Self {
+            desktop,
+            layout,
+            dir,
+            manifest,
+            next_index: 1,
+            segment: None,
+            next_frame: Instant::now(),
+            frame_interval,
+            encode: EncodeSettings::with_framerate(settings.fps.framerate_token()),
+            elapsed: Duration::ZERO,
+            stretch: None,
+            bytes_per_frame,
+            save_dir: commands::resolved_folder(&settings),
+            filename_pattern: settings.filename_pattern,
+            computer: commands::computer_name(),
+            border: settings.recording_border,
+            border_rects,
+            excluded: settings.excluded_monitors.clone(),
+            last_list,
+            resolution: settings.resolution,
+            black_streak: 0,
+            rebound_for_black: false,
+            placeholder: false,
+            paused: false,
+            system_held: false,
+            pending_since: None,
+            frames_sent: 0,
+            single_fail: 0,
+            last_perm: Instant::now(),
+        };
+        session.open_and_write(ffmpeg)?;
+        session.stretch = Some(Instant::now());
+        session.next_frame = Instant::now() + session.frame_interval;
+        Ok(session)
+    }
+
+    fn fold_elapsed(&mut self) {
+        if let Some(start) = self.stretch.take() {
+            self.elapsed += start.elapsed();
+        }
+    }
+
+    fn sync_live(&self, phase: Phase) {
+        live::set_session(
+            phase,
+            self.elapsed,
+            self.stretch,
+            self.bytes_per_frame,
+            self.frame_interval,
+            self.border,
+            self.border_rects.clone(),
+        );
+    }
+
+    fn open_and_write(&mut self, ffmpeg: &Path) -> Result<(), String> {
+        self.open_segment(ffmpeg)?;
+        self.write_frame()?;
+        Ok(())
+    }
+
+    fn open_segment(&mut self, ffmpeg: &Path) -> Result<(), String> {
+        let name = segment_name(self.next_index);
+        self.next_index = self.next_index.saturating_add(1);
+        let path = self.dir.join(&name);
+        let args = encode_segment_args(
+            self.layout.output_width,
+            self.layout.output_height,
+            self.layout.output_width,
+            self.layout.output_height,
+            &path,
+            &self.encode,
+        );
+        let stderr_path = self.dir.join(format!("{name}.log"));
+        let stderr = File::create(&stderr_path).map_err(|err| err.to_string())?;
+        let mut proc = Proc::new(ffmpeg);
+        proc.args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            proc.creation_flags(0x0800_0000);
+        }
+        let child = proc
+            .spawn()
+            .map_err(|err| format!("Could not start the encoder: {err}"))?;
+        crate::instance::track_child(child.id());
+        self.segment = Some(SegmentProc {
+            child,
+            name,
+            path,
+            started: Instant::now(),
+        });
+        Ok(())
+    }
+
+    fn poll_displays(&mut self, ffmpeg: &Path) -> Result<bool, String> {
+        let _ = crate::displays::take_dirty();
+        let Ok(observed) = Desktop::list() else {
+            return Ok(false);
+        };
+        let current = self.last_list.clone();
+        if let Some(event) = crate::displays::take_power() {
+            return self.on_power(ffmpeg, event);
+        }
+        let topology = displays_changed(&current, &observed);
+        let handles = handles_changed(&current, &observed);
+        let black = recorder_core::black_frames_force_refresh(self.black_streak);
+        if !refresh_needed(&current, &observed, self.black_streak) && !black {
+            return Ok(false);
+        }
+        if !topology && !handles && black && self.rebound_for_black {
+            return Ok(false);
+        }
+        if !topology && !handles && black {
+            self.rebound_for_black = true;
+        }
+        self.last_list = observed;
+        let mut desktop = match Desktop::open() {
+            Ok(desktop) => desktop,
+            Err(err) => {
+                log(&format!("display refresh: {err}"));
+                return Ok(false);
+            }
+        };
+        if desktop.descriptions().is_empty() {
+            return self.use_placeholder(ffmpeg, desktop);
+        }
+        desktop.exclude(&self.excluded);
+        let changed = displays_changed(self.desktop.descriptions(), desktop.descriptions())
+            || handles_changed(self.desktop.descriptions(), desktop.descriptions())
+            || self.placeholder;
+        let geometry = displays_changed(self.desktop.descriptions(), desktop.descriptions());
+        if geometry {
+            match self.pending_since {
+                None => {
+                    self.pending_since = Some(Instant::now());
+                    return Ok(false);
+                }
+                Some(since) if !stable_long_enough(since.elapsed()) => return Ok(false),
+                Some(_) => self.pending_since = None,
+            }
+        } else {
+            self.pending_since = None;
+        }
+        if !changed && self.single_fail < 3 {
+            self.desktop = desktop;
+            self.black_streak = 0;
+            return Ok(false);
+        }
+        self.single_fail = 0;
+        self.rebound_for_black = false;
+        self.retarget(ffmpeg, desktop)
+    }
+
+    fn on_power(&mut self, ffmpeg: &Path, event: PowerEvent) -> Result<bool, String> {
+        let state = if self.paused && !self.system_held {
+            HoldState::UserPaused
+        } else if self.system_held {
+            HoldState::SystemHeld
+        } else {
+            HoldState::Running
+        };
+        match apply_power(state, event) {
+            HoldState::SystemHeld if !self.system_held => {
+                let _ = self.close_segment();
+                self.system_held = true;
+                self.paused = true;
+                self.sync_live(Phase::Paused);
+                live::set_lock_hold(true);
+                Ok(true)
+            }
+            HoldState::Running if self.system_held => {
+                self.system_held = false;
+                self.paused = false;
+                self.black_streak = 0;
+                self.rebound_for_black = false;
+                self.single_fail = 0;
+                live::set_lock_hold(false);
+                if let Ok(desktop) = Desktop::open() {
+                    let _ = self.install_desktop(desktop);
+                    let _ = self.open_and_write(ffmpeg);
+                }
+                self.stretch = Some(Instant::now());
+                self.sync_live(Phase::Recording);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn use_placeholder(&mut self, ffmpeg: &Path, desktop: Desktop) -> Result<bool, String> {
+        self.desktop = desktop;
+        if self.placeholder && (self.segment.is_some() || self.paused) {
+            return Ok(false);
+        }
+        log("no displays are attached; keeping the session on a placeholder");
+        let recording = self.segment.is_some();
+        if recording {
+            let _ = self.close_segment();
+        }
+        self.placeholder = true;
+        self.black_streak = 0;
+        self.layout = Layout {
+            canvas_width: PLACEHOLDER_EDGE,
+            canvas_height: PLACEHOLDER_EDGE,
+            output_width: PLACEHOLDER_EDGE,
+            output_height: PLACEHOLDER_EDGE,
+            monitors: Vec::new(),
+        };
+        self.border_rects.clear();
+        live::set_monitors(Vec::new());
+        if recording {
+            self.open_and_write(ffmpeg)?;
+            self.next_frame = Instant::now() + self.frame_interval;
+        }
+        self.sync_live(self.current_phase());
+        Ok(true)
+    }
+
+    fn retarget(&mut self, ffmpeg: &Path, desktop: Desktop) -> Result<bool, String> {
+        let recording = self.segment.is_some();
+        if recording {
+            let _ = self.close_segment();
+        }
+        self.install_desktop(desktop)?;
+        log(&format!(
+            "displays changed; canvas {}x{}",
+            self.layout.canvas_width, self.layout.canvas_height
+        ));
+        if recording {
+            self.open_and_write(ffmpeg)?;
+            self.next_frame = Instant::now() + self.frame_interval;
+        }
+        self.sync_live(self.current_phase());
+        Ok(true)
+    }
+
+    fn install_desktop(&mut self, mut desktop: Desktop) -> Result<(), String> {
+        live::set_monitors(included_inputs(desktop.descriptions(), &[]));
+        desktop.exclude(&self.excluded);
+        if desktop.inputs().is_empty() {
+            self.placeholder = true;
+            self.desktop = desktop;
+            self.layout = Layout {
+                canvas_width: PLACEHOLDER_EDGE,
+                canvas_height: PLACEHOLDER_EDGE,
+                output_width: PLACEHOLDER_EDGE,
+                output_height: PLACEHOLDER_EDGE,
+                monitors: Vec::new(),
+            };
+            self.border_rects.clear();
+            self.black_streak = 0;
+            return Ok(());
+        }
+        let mut layout = layout_monitors(
+            desktop.inputs(),
+            OutputLimits {
+                max_width: 16_384,
+                max_height: 16_384,
+            },
+        )
+        .map_err(|err| err.to_string())?;
+        let (output_w, output_h) = scaled_output(
+            layout.canvas_width,
+            layout.canvas_height,
+            self.resolution,
+        );
+        layout.output_width = output_w;
+        layout.output_height = output_h;
+        self.border_rects = desktop
+            .inputs()
+            .iter()
+            .map(|monitor| BorderRect {
+                x: recorder_core::border_dip(
+                    monitor.origin_x,
+                    monitor.pixel_width,
+                    monitor.origin_width,
+                ),
+                y: recorder_core::border_dip(
+                    monitor.origin_y,
+                    monitor.pixel_height,
+                    monitor.origin_height,
+                ),
+                w: recorder_core::border_dip(
+                    monitor.origin_width as i32,
+                    monitor.pixel_width,
+                    monitor.origin_width,
+                )
+                .max(1) as u32,
+                h: recorder_core::border_dip(
+                    monitor.origin_height as i32,
+                    monitor.pixel_height,
+                    monitor.origin_height,
+                )
+                .max(1) as u32,
+            })
+            .collect();
+        self.placeholder = false;
+        self.black_streak = 0;
+        self.desktop = desktop;
+        self.layout = layout;
+        Ok(())
+    }
+
+    fn current_phase(&self) -> Phase {
+        if self.paused {
+            Phase::Paused
+        } else {
+            Phase::Recording
+        }
+    }
+
+    fn write_frame(&mut self) -> Result<(), String> {
+        let bytes = if self.placeholder {
+            render_frame(&self.layout, &[]).map_err(|err| err.to_string())?
+        } else {
+            let grabbed = self.desktop.grab();
+            let expected = self.desktop.inputs().len();
+            if grabbed.len() < expected {
+                self.single_fail = self.single_fail.saturating_add(1);
+            } else {
+                self.single_fail = 0;
+            }
+            if all_failed_or_black(&grabbed, expected) {
+                self.black_streak = self.black_streak.saturating_add(1);
+            } else {
+                self.black_streak = 0;
+                self.rebound_for_black = false;
+            }
+            self.frames_sent = self.frames_sent.saturating_add(1);
+            let elapsed = self.elapsed.as_secs_f64()
+                + self.stretch.map(|start| start.elapsed().as_secs_f64()).unwrap_or(0.0);
+            if elapsed >= 60.0
+                && pace_is_behind(
+                    self.frames_sent,
+                    elapsed,
+                    1.0 / self.frame_interval.as_secs_f64().max(0.05),
+                )
+            {
+                live::set_pace_warning(true);
+            }
+            let borrowed: Vec<FramePixels<'_>> = grabbed
+                .iter()
+                .map(|frame| FramePixels {
+                    id: &frame.id,
+                    width: frame.width,
+                    height: frame.height,
+                    rgba: &frame.rgba,
+                })
+                .collect();
+            render_frame(&self.layout, &borrowed).map_err(|err| err.to_string())?
+        };
+        let segment = self
+            .segment
+            .as_mut()
+            .ok_or_else(|| "encoder is not running".to_string())?;
+        let stdin = segment
+            .child
+            .stdin
+            .as_mut()
+            .ok_or_else(|| "encoder pipe is closed".to_string())?;
+        stdin
+            .write_all(&bytes)
+            .map_err(|err| format!("encoder stopped: {err}"))?;
+        stdin
+            .flush()
+            .map_err(|err| format!("encoder stopped: {err}"))?;
+        Ok(())
+    }
+
+    fn close_segment(&mut self) -> Result<(), String> {
+        let Some(mut segment) = self.segment.take() else {
+            return Ok(());
+        };
+        drop(segment.child.stdin.take());
+        let encoder_pid = segment.child.id();
+        let started = Instant::now();
+        let mut previous = fs::metadata(&segment.path).map(|meta| meta.len()).unwrap_or(0);
+        let status = loop {
+            match segment.child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    let size = fs::metadata(&segment.path).map(|meta| meta.len()).unwrap_or(0);
+                    if started.elapsed() >= Duration::from_secs(2)
+                        && !keep_waiting_for_encoder(previous, size, started.elapsed())
+                    {
+                        let _ = segment.child.kill();
+                        let _ = segment.child.wait();
+                        crate::instance::forget_child(encoder_pid);
+                        return Err("encoder did not finish the segment".into());
+                    }
+                    previous = size;
+                    thread::sleep(Duration::from_millis(200));
+                }
+                Err(err) => {
+                crate::instance::forget_child(encoder_pid);
+                return Err(err.to_string());
+            }
+            }
+        };
+        crate::instance::forget_child(encoder_pid);
+        if status.success() && mp4_looks_finalized(&segment.path) {
+            self.manifest.segments.push(SegmentNote {
+                name: segment.name.clone(),
+                canvas_width: self.layout.canvas_width,
+                canvas_height: self.layout.canvas_height,
+                output_width: self.layout.output_width,
+                output_height: self.layout.output_height,
+            });
+            self.manifest.completed_segments.push(segment.name);
+            let _ = write_manifest(&self.dir.join("manifest.json"), &self.manifest);
+            Ok(())
+        } else {
+            Err(format!(
+                "segment {} did not finalize ({status})",
+                segment.path.display()
+            ))
+        }
+    }
+}
+
+enum Note {
+    Live,
+    Phase(Phase),
+    Info {
+        title: String,
+        body: String,
+    },
+    Finished {
+        path: Option<PathBuf>,
+        title: String,
+        body: String,
+        can_retry: bool,
+    },
+    Exit,
+}
+
+fn post(app: &AppHandle, note: Note) {
+    let handle = app.clone();
+    let _ = app.clone().run_on_main_thread(move || match note {
+        Note::Live => crate::border::sync(&handle),
+        Note::Phase(phase) => ui::apply_phase(&handle, phase),
+        Note::Info { title, body } => ui::dialog(&title, &body),
+        Note::Finished {
+            path,
+            title,
+            body,
+            can_retry,
+        } => {
+            if let Some(path) = path.as_ref().filter(|path| path.is_file()) {
+                crate::store::set_latest(path);
+            }
+            ui::apply_phase(&handle, Phase::Idle);
+            crate::live::set_notice(Some(crate::live::Notice {
+                title,
+                body,
+                path,
+                can_retry,
+            }));
+        }
+        Note::Exit => ui::allow_exit_and_quit(&handle),
+    });
+}

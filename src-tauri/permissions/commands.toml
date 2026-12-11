@@ -1,0 +1,27 @@
+[[permission]]
+identifier = "allow-recorder-commands"
+description = "Commands used by the local window. The update check is not one of these commands."
+commands.allow = [
+  "snapshot",
+  "start_recording",
+  "pause_or_resume",
+  "stop_recording",
+  "refresh_monitors",
+  "set_monitor_included",
+  "pick_save_folder",
+  "use_desktop_folder",
+  "use_local_recordings",
+  "open_sessions_folder",
+  "save_settings",
+  "apply_preset",
+  "preview_filename",
+  "open_recording_folder",
+  "open_saved_file",
+  "dismiss_notice",
+  "retry_pending_save",
+  "delete_latest_recording",
+  "ack_first_run",
+  "interface_copy",
+  "set_language",
+  "open_update",
+]

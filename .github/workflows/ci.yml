@@ -1,0 +1,152 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Tests and network audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install FFmpeg for the encode test
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Test layout, compositing, and segment join
+        run: cargo test -p recorder-core
+      - name: Audit application source
+        run: bash scripts/audit-no-network.sh
+      - name: The bundled build enables the join filters
+        run: bash scripts/check-ffmpeg-filters.sh
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --locked
+      - name: Reject HTTP crates
+        run: cargo deny check bans sources
+
+  windows:
+    name: Windows installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        with:
+          path: target/ffmpeg-build
+          key: ffmpeg-v3-${{ runner.os }}-x86_64-pc-windows-msvc-${{ hashFiles('scripts/build-bundled-ffmpeg.sh') }}
+      - name: MSYS2 toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: >-
+            base-devel
+            git
+            curl
+            tar
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-make
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-binutils
+      - name: Build FFmpeg sidecar
+        shell: msys2 {0}
+        run: ./scripts/build-bundled-ffmpeg.sh
+        env:
+          RUST_TARGET: x86_64-pc-windows-msvc
+      - name: Join mixed sizes with the bundled sidecar
+        shell: msys2 {0}
+        run: bash ./scripts/ci-join-mixed.sh "src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe"
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2"
+      - name: Build installer
+        run: cargo tauri build --target x86_64-pc-windows-msvc --bundles nsis
+        working-directory: src-tauri
+      - name: Reject a WebView2 downloader in the built installer
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem "target\x86_64-pc-windows-msvc\release\bundle\nsis\*-setup.exe" | Select-Object -First 1
+          if (-not $setup) { throw "NSIS installer was not produced." }
+          # Tauri's NSIS template mentions the WebView2 URL inside branches that
+          # webviewInstallMode=skip does not compile. Search the finished exe.
+          $text = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($setup.FullName))
+          if ($text -match "go\.microsoft\.com/fwlink" -or $text -match "MicrosoftEdgeWebview2Setup") {
+            throw "Built installer contains a WebView2 download."
+          }
+          Write-Host "Installer has no WebView2 download URL ($($setup.Name), $($setup.Length) bytes)."
+      - name: Portable zip
+        shell: pwsh
+        run: |
+          $dir = "portable"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\ai-workflow-recorder.exe $dir\
+          Copy-Item src-tauri\binaries\ffmpeg-x86_64-pc-windows-msvc.exe $dir\
+          Compress-Archive -Path "$dir\*" -DestinationPath Berry-Workflow-Recorder-windows-portable.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Berry-Workflow-Recorder-windows-nsis
+          path: target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Berry-Workflow-Recorder-windows-portable
+          path: Berry-Workflow-Recorder-windows-portable.zip
+          if-no-files-found: error
+
+  macos:
+    name: macOS ${{ matrix.target }}
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        with:
+          path: target/ffmpeg-build
+          key: ffmpeg-v3-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('scripts/build-bundled-ffmpeg.sh') }}
+      - name: NASM for x264
+        run: brew install nasm
+      - name: Build FFmpeg sidecar
+        run: ./scripts/build-bundled-ffmpeg.sh
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+      - name: Confirm the sidecar has no network protocols
+        run: |
+          bin="src-tauri/binaries/ffmpeg-${{ matrix.target }}"
+          "$bin" -hide_banner -protocols | tee /tmp/protocols.txt
+          if grep -E '^[[:space:]]*(http|https|rtmp|tcp|tls|udp|ftp)[[:space:]]*$' /tmp/protocols.txt; then
+            echo "sidecar still has a network protocol"
+            exit 1
+          fi
+      - name: Join mixed sizes with the bundled sidecar
+        run: bash ./scripts/ci-join-mixed.sh "src-tauri/binaries/ffmpeg-${{ matrix.target }}"
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2"
+      - name: Build disk image
+        run: cargo tauri build --target ${{ matrix.target }} --bundles dmg
+        working-directory: src-tauri
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Berry-Workflow-Recorder-macos-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+          if-no-files-found: error

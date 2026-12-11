@@ -1,0 +1,26 @@
+{
+  "version": "0.4",
+  "windows_url": "https://example.com/Berry-Workflow-Recorder-windows-setup.exe",
+  "mac_url": "https://example.com/Berry-Workflow-Recorder-macos-aarch64.dmg",
+  "mac_intel_url": "https://example.com/Berry-Workflow-Recorder-macos-x64.dmg",
+  "notes_en": "What's new is listed in features_en. This note is the fallback when that list is empty.",
+  "notes_zh_TW": "新功能寫在 features_zh_TW。清單是空的時候，才會改顯示這段說明。",
+  "features_en": [
+    "Mixed monitor sizes save on the first launch.",
+    "Locking or sleeping the screen pauses recording.",
+    "Quit waits for the open piece to finish instead of cutting it off.",
+    "The tray icon turns red while recording and yellow while paused.",
+    "A cloud Desktop is not used for new recordings unless you choose it.",
+    "Opening the app again shows the window that is already running.",
+    "The file name uses the clock from when you pressed Start."
+  ],
+  "features_zh_TW": [
+    "螢幕大小不一樣時，第一次開啟就會存檔。",
+    "鎖定或睡眠時會暫停錄製。",
+    "結束會等正在寫的片段完成，不會直接砍掉。",
+    "錄製時系統匣圖示會變紅，暫停時會變黃。",
+    "除非你自己選擇，新的錄製不會存到雲端桌面。",
+    "再次開啟時會顯示已在執行的視窗。",
+    "檔名用的是按下開始時的時間。"
+  ]
+}

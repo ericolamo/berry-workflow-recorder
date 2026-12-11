@@ -1,0 +1,37 @@
+# Air-gap check for the lockfile. The bans are the point: this app must not
+# depend on an HTTP or TLS client. Duplicate versions are warnings.
+
+[graph]
+targets = [
+  "x86_64-pc-windows-msvc",
+  "aarch64-apple-darwin",
+  "x86_64-apple-darwin",
+  "x86_64-unknown-linux-gnu",
+]
+
+[advisories]
+yanked = "warn"
+unmaintained = "none"
+
+[bans]
+multiple-versions = "warn"
+# ureq and rustls are allowed for exactly one HTTPS GET of the update manifest
+# in src-tauri/src/update.rs. native-tls, hyper, and reqwest stay banned so the
+# rest of the app cannot grow another HTTP stack. scripts/audit-no-network.sh
+# checks that this URL and ureq appear only in that module.
+deny = [
+  { name = "reqwest", reason = "HTTP client" },
+  { name = "hyper", reason = "HTTP client" },
+  { name = "attohttpc", reason = "HTTP client" },
+  { name = "isahc", reason = "HTTP client" },
+  { name = "curl", reason = "HTTP client" },
+  { name = "curl-sys", reason = "HTTP client" },
+  { name = "tungstenite", reason = "WebSocket client" },
+  { name = "tokio-tungstenite", reason = "WebSocket client" },
+  { name = "native-tls", reason = "TLS stack" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

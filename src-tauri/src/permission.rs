@@ -1,0 +1,56 @@
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const SCREEN_RECORDING_HELP: &str = "\
+macOS has not allowed screen recording yet.
+
+1. Open System Settings → Privacy & Security → Screen Recording.
+2. Turn on Berry Workflow Recorder. If the switch is already on, turn it off and on again.
+3. Quit this app from its menu and open it again.
+4. Press Start.
+
+Until that permission is on, nothing is recorded. The icon stays neutral.";
+
+pub fn screen_recording_allowed() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        preflight()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+pub fn ensure_screen_recording() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        if preflight() {
+            return Ok(());
+        }
+        let _ = request();
+        if preflight() {
+            return Ok(());
+        }
+        return Err(crate::i18n::t("dialog.permission.body"));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn preflight() -> bool {
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+#[cfg(target_os = "macos")]
+fn request() -> bool {
+    unsafe { CGRequestScreenCaptureAccess() }
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
+}

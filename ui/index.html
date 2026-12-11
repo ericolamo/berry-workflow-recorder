@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; font-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none';">
+  <title>Berry Workflow Recorder</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <span class="mark" aria-hidden="true"></span>
+      <div>
+        <p class="eyebrow">
+          <span data-i18n="app.name">Berry Workflow Recorder</span>
+          <span id="version" class="version"></span>
+          <button type="button" id="update-pill" class="update-pill" hidden>
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2 3.4 7.2h2.8V13h3.6V7.2h2.8L8 2.2z"/></svg>
+            <span data-i18n="update.available">Update available</span>
+          </button>
+        </p>
+        <h1 data-i18n="header.title">Screen recording</h1>
+      </div>
+    </div>
+    <div class="header-tools">
+      <div class="lang" role="group" aria-label="Language">
+        <button type="button" id="lang-en" class="lang-btn">EN</button>
+        <button type="button" id="lang-zh" class="lang-btn">中文</button>
+      </div>
+      <nav class="tabs" aria-label="Sections">
+        <button type="button" class="tab active" data-tab="record" data-i18n="tab.record">Record</button>
+        <button type="button" class="tab" data-tab="settings" data-i18n="tab.settings">Settings</button>
+      </nav>
+    </div>
+  </header>
+
+  <section id="notice" class="notice" hidden>
+    <h2 id="notice-title"></h2>
+    <p id="notice-body"></p>
+    <div class="row-actions">
+      <button type="button" id="notice-open" class="btn ghost" data-i18n="last.openFolder">Open folder</button>
+      <button type="button" id="notice-file" class="btn ghost" data-i18n="last.openFile">Open file</button>
+      <button type="button" id="notice-retry" class="btn ghost" data-i18n="notice.retry" hidden>Try saving again</button>
+      <button type="button" id="notice-dismiss" class="btn ghost" data-i18n="notice.dismiss">Dismiss</button>
+    </div>
+  </section>
+
+  <main id="record" class="panel">
+    <section class="status-card">
+      <div class="status-row">
+        <span id="status-dot" class="status-dot idle"></span>
+        <div>
+          <p id="status-label" class="status-label" data-i18n="status.idle">Idle</p>
+          <p id="status-detail" class="muted" data-i18n="status.idle.detail">Not recording. Nothing is captured.</p>
+          <p id="pace-warning" class="error" hidden></p>
+        </div>
+      </div>
+      <dl class="meters">
+        <div>
+          <dt data-i18n="meter.elapsed">Elapsed</dt>
+          <dd id="elapsed">00:00:00</dd>
+        </div>
+        <div>
+          <dt data-i18n="meter.size">Estimated size</dt>
+          <dd id="estimated">0 MB</dd>
+        </div>
+      </dl>
+    </section>
+
+    <section class="controls" aria-label="Recording controls">
+      <button type="button" id="start" class="btn start" data-i18n="btn.start">Start</button>
+      <button type="button" id="pause" class="btn pause" data-i18n="btn.pause" disabled>Pause</button>
+      <button type="button" id="stop" class="btn stop" data-i18n="btn.stop" disabled>Stop</button>
+    </section>
+
+    <section class="privacy-box" aria-label="Privacy">
+      <h2 data-i18n="privacy.title">🔒 Your recording stays with you</h2>
+      <ol>
+        <li data-i18n="privacy.1">Only you can see it, and it's saved only to your computer.</li>
+        <li data-i18n="privacy.2">Works fully offline. The only internet connection is a check for updates; recordings never leave your computer.</li>
+        <li data-i18n="privacy.3">It only records while the light is red. Click Pause or Stop anytime.</li>
+        <li data-i18n="privacy.4">No sound, only your screens.</li>
+        <li data-i18n="privacy.5">You decide if and when to share the file.</li>
+        <li data-i18n="privacy.6">A protected movie, a remote desktop, or a Windows security prompt can stay black. Very bright HDR screens can look washed out. Those limits are in the system capture, not a setting in this app.</li>
+      </ol>
+    </section>
+
+    <section class="desk-card">
+      <div class="section-head">
+        <h2 data-i18n="desk.title">Displays</h2>
+        <button type="button" id="refresh" class="btn ghost" data-i18n="desk.refresh">Refresh</button>
+      </div>
+      <p class="muted" data-i18n="desk.help">Detected when you press Start, or with Refresh. The recording uses this arrangement.</p>
+      <div id="desk" class="desk" aria-label="Monitor layout"></div>
+      <p id="desk-empty" class="muted" data-i18n="desk.empty">No displays detected yet.</p>
+    </section>
+
+    <section class="last-card">
+      <h2 data-i18n="last.title">Last recording</h2>
+      <p id="last-empty" class="muted" data-i18n="last.empty">No recording yet.</p>
+      <div id="last" class="last" hidden>
+        <div>
+          <p id="last-name" class="last-name"></p>
+          <p id="last-path" class="path"></p>
+          <p id="last-size" class="muted"></p>
+        </div>
+        <div class="row-actions">
+          <button type="button" id="open-folder" class="btn ghost" data-i18n="last.openFolder">Open folder</button>
+          <button type="button" id="open-file" class="btn ghost" data-i18n="last.openFile">Open file</button>
+          <button type="button" id="delete-last" class="btn danger" data-i18n="last.delete">Delete</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <main id="settings" class="panel" hidden>
+    <section class="card">
+      <h2 data-i18n="picture.title">Picture</h2>
+      <p class="muted" data-i18n="picture.help">Low, Standard, and High fill the two dropdowns. Change either dropdown and the shortcut clears.</p>
+      <div class="presets" role="group" aria-label="Quality shortcuts">
+        <button type="button" class="chip" data-preset="low" data-i18n="preset.low">Low</button>
+        <button type="button" class="chip" data-preset="standard" data-i18n="preset.standard">Standard</button>
+        <button type="button" class="chip" data-preset="high" data-i18n="preset.high">High</button>
+      </div>
+      <label class="field">
+        <span data-i18n="field.resolution">Resolution</span>
+        <select id="resolution">
+          <option value="native" data-i18n="res.native">Native</option>
+          <option value="75" data-i18n="res.75">75%</option>
+          <option value="50" data-i18n="res.50">50%</option>
+          <option value="1080p" data-i18n="res.1080">1080p equivalent</option>
+          <option value="720p" data-i18n="res.720">720p equivalent</option>
+        </select>
+      </label>
+      <label class="field">
+        <span data-i18n="field.fps">Frames per second</span>
+        <select id="fps">
+          <option value="0.5">0.5</option>
+          <option value="1">1</option>
+          <option value="2">2</option>
+          <option value="5">5</option>
+          <option value="10">10</option>
+        </select>
+      </label>
+      <p id="estimate" class="estimate">About 0 GB per 8-hour day.</p>
+    </section>
+
+    <section class="card">
+      <h2 data-i18n="save.title">Save recordings to</h2>
+      <p id="save-path" class="path"></p>
+      <p id="cloud-hint" class="error" hidden></p>
+      <div class="row-actions">
+        <button type="button" id="pick-folder" class="btn ghost" data-i18n="save.choose">Choose folder</button>
+        <button type="button" id="use-desktop" class="btn ghost" data-i18n="save.desktop">Use Desktop</button>
+        <button type="button" id="use-local" class="btn ghost" data-i18n="cloud.useLocal">Keep it on this computer</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2 data-i18n="sessions.title">Pieces while recording</h2>
+      <p id="sessions-path" class="path"></p>
+      <p class="muted" data-i18n="sessions.help">Uninstalling does not delete a recording that was already saved. Unfinished pieces stay in this folder until the next launch can join them.</p>
+      <div class="row-actions">
+        <button type="button" id="open-sessions" class="btn ghost" data-i18n="sessions.open">Open pieces folder</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2 data-i18n="name.title">File name</h2>
+      <label class="field">
+        <span data-i18n="name.pattern">Pattern</span>
+        <input id="pattern" type="text" spellcheck="false" autocomplete="off" value="WorkflowRecording-{date}-{time}">
+      </label>
+      <p class="muted" data-i18n="name.help">Tokens: <code>{date}</code> is YYYY-MM-DD, <code>{time}</code> is HHMM, <code>{computer}</code> is this computer's name. Any letters are allowed. These are not: \ / : * ? " &lt; &gt; |</p>
+      <p id="name-preview" class="preview"></p>
+      <p id="name-error" class="error" hidden></p>
+    </section>
+
+    <section class="card">
+      <h2 data-i18n="monitors.title">Displays to record</h2>
+      <ul id="monitor-list" class="monitor-list"></ul>
+    </section>
+
+    <section class="card toggles">
+      <label class="toggle"><input id="login" type="checkbox"> <span data-i18n="toggle.login">Launch at login</span></label>
+      <label class="toggle"><input id="border" type="checkbox"> <span data-i18n="toggle.border">Thin red border while recording</span></label>
+      <label class="field">
+        <span data-i18n="old.title">Old recordings</span>
+        <select id="delete-policy">
+          <option value="ask" data-i18n="old.ask">Ask before deleting</option>
+          <option value="keep" data-i18n="old.keep">Keep them</option>
+        </select>
+      </label>
+    </section>
+  </main>
+
+  <div id="whats-new" class="modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="whats-new-title">
+      <h2 id="whats-new-title"></h2>
+      <ul id="whats-new-list"></ul>
+      <div class="row-actions">
+        <button type="button" id="whats-new-download" class="btn start"></button>
+        <button type="button" id="whats-new-later" class="btn ghost"></button>
+      </div>
+    </div>
+  </div>
+
+  <script src="locales/catalog.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
