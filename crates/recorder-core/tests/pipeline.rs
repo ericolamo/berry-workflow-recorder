@@ -3,16 +3,16 @@
 //! Skips only when the `ffmpeg` binary is not installed. CI installs it.
 
 use recorder_core::{
-    concat_args, concat_script, encode_segment_args, layout_monitors, parse_frame_count,
+    command, concat_args, concat_script, encode_segment_args, layout_monitors, parse_frame_count,
     render_frame, EncodeSettings, FramePixels, MonitorInput, OutputLimits,
 };
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn ffmpeg() -> Option<String> {
-    let ok = Command::new("ffmpeg")
+    let ok = command("ffmpeg")
         .arg("-version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -59,7 +59,7 @@ fn encode_segment(bin: &str, layout: &recorder_core::Layout, frames: &[Vec<u8>],
         output,
         &settings(),
     );
-    let mut child = Command::new(bin)
+    let mut child = command(bin)
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -143,7 +143,7 @@ fn composited_segments_join_into_one_playable_file() {
     std::fs::write(&list, script).unwrap();
     let joined = dir.join("joined.mp4");
     let concat = concat_args(&list, &joined);
-    let status = Command::new(&bin)
+    let status = command(&bin)
         .args(&concat)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -155,7 +155,7 @@ fn composited_segments_join_into_one_playable_file() {
         String::from_utf8_lossy(&status.stderr)
     );
 
-    let decoded = Command::new(&bin)
+    let decoded = command(&bin)
         .args([
             "-hide_banner",
             "-nostdin",
@@ -171,7 +171,7 @@ fn composited_segments_join_into_one_playable_file() {
     let frames = parse_frame_count(&stderr).unwrap_or(0);
     assert!(frames >= 4, "expected at least 4 frames, stderr:\n{stderr}");
 
-    let raw = Command::new(&bin)
+    let raw = command(&bin)
         .args([
             "-hide_banner",
             "-loglevel",

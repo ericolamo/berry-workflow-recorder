@@ -1,9 +1,6 @@
 //! Launch at login uses a local registry value or a LaunchAgent file. No network.
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::Command;
 
 const APP_NAME: &str = "Berry Workflow Recorder";
 #[cfg(target_os = "macos")]
@@ -23,7 +20,7 @@ pub fn set_enabled(enabled: bool) {
 #[cfg(windows)]
 fn enable(exe: &Path) {
     let value = format!("\"{}\"", exe.display());
-    let _ = Command::new("reg")
+    let _ = recorder_core::command("reg")
         .args([
             "add",
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -35,13 +32,12 @@ fn enable(exe: &Path) {
             &value,
             "/f",
         ])
-        .creation_flags(0x0800_0000)
         .status();
 }
 
 #[cfg(windows)]
 fn disable() {
-    let _ = Command::new("reg")
+    let _ = recorder_core::command("reg")
         .args([
             "delete",
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -49,7 +45,6 @@ fn disable() {
             APP_NAME,
             "/f",
         ])
-        .creation_flags(0x0800_0000)
         .status();
 }
 

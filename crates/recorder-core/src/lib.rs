@@ -14,6 +14,7 @@ mod extras;
 mod session;
 mod single;
 mod settings;
+mod spawn;
 
 pub use composite::{render_frame, CompositeError, FramePixels};
 pub use extras::{
@@ -52,12 +53,13 @@ pub use place::{
 };
 pub use session::{
     concat_attempts, concat_script, copy_file_durable, decide_recovery, list_segment_names,
-    mp4_looks_finalized, parse_segment_index, read_manifest, read_published_marker,
+    mp4_duration_secs, mp4_looks_finalized, parse_segment_index, read_manifest, read_published_marker,
     remove_session_dir, segment_fault, segment_name, write_manifest, write_published_marker,
     JoinedFile, Manifest, MonitorRecord, RecoveryAction, RecoveryInput, SegmentFault, SegmentNote,
     SegmentReadability, SessionError, JOINED_FILE_NAME, PUBLISHED_MARKER,
 };
 pub use single::{launch_step, LaunchStep};
+pub use spawn::{command, CREATE_NO_WINDOW};
 pub use settings::{
     estimate_8h_bytes, estimate_bytes, parse_settings, recording_file, render_stem,
     sanitize_computer, scaled_output, settings_json, validate_pattern, validate_save_folder,

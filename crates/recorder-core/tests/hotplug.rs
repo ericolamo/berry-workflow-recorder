@@ -2,16 +2,16 @@
 //! The joined file is the largest canvas, with the smaller segment padded.
 
 use recorder_core::{
-    concat_pad_script_args, encode_segment_args, join_plan, pad_filter_graph, simulate_hotplug,
-    EncodeSettings, JoinPlan, Resolution, SimStep,
+    command, concat_pad_script_args, encode_segment_args, join_plan, pad_filter_graph,
+    simulate_hotplug, EncodeSettings, JoinPlan, Resolution, SimStep,
 };
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn ffmpeg() -> Option<String> {
-    let ok = Command::new("ffmpeg")
+    let ok = command("ffmpeg")
         .arg("-version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -91,7 +91,7 @@ fn scripted_hotplug_joins_to_the_largest_canvas() {
     let args = concat_pad_script_args(&script, &paths, &joined, &encode_settings());
     assert!(args.iter().any(|arg| arg == "-filter_complex_script"));
     assert!(!args.iter().any(|arg| arg.contains("concat=n=")));
-    let status = Command::new(&bin)
+    let status = command(&bin)
         .args(&args)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -103,7 +103,7 @@ fn scripted_hotplug_joins_to_the_largest_canvas() {
         String::from_utf8_lossy(&status.stderr)
     );
 
-    let raw = Command::new(&bin)
+    let raw = command(&bin)
         .args([
             "-hide_banner",
             "-loglevel",
@@ -157,7 +157,7 @@ fn encode_settings() -> EncodeSettings {
 
 fn encode_raw(bin: &str, width: u32, height: u32, frame: &[u8], output: &Path) {
     let args = encode_segment_args(width, height, width, height, output, &encode_settings());
-    let mut child = Command::new(bin)
+    let mut child = command(bin)
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

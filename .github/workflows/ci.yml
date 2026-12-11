@@ -28,6 +28,8 @@ jobs:
         run: bash scripts/audit-no-network.sh
       - name: The bundled build enables the join filters
         run: bash scripts/check-ffmpeg-filters.sh
+      - name: Child processes stay hidden on Windows
+        run: bash scripts/check-hidden-spawns.sh
       - name: Install cargo-deny
         run: cargo install cargo-deny --locked
       - name: Reject HTTP crates

@@ -2,17 +2,17 @@
 //! is a file, not a command-line argument.
 
 use recorder_core::{
-    concat_pad_script_args, duration_is_acceptable, duration_probe_args, encode_segment_args,
-    join_plan, pad_filter_graph, parse_media_duration, segment_fault, EncodeSettings, JoinPlan,
-    SegmentFault,
+    command, concat_pad_script_args, duration_is_acceptable, duration_probe_args,
+    encode_segment_args, join_plan, pad_filter_graph, parse_media_duration, segment_fault,
+    EncodeSettings, JoinPlan, SegmentFault,
 };
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn ffmpeg() -> Option<String> {
-    let ok = Command::new("ffmpeg")
+    let ok = command("ffmpeg")
         .arg("-version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -52,7 +52,7 @@ fn box_of(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
 
 fn encode(bin: &str, width: u32, height: u32, output: &Path) {
     let args = encode_segment_args(width, height, width, height, output, &encode_settings());
-    let mut child = Command::new(bin)
+    let mut child = command(bin)
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -120,7 +120,7 @@ fn odd_canvas_is_even_and_twenty_nine_segments_join_from_a_script() {
     std::fs::write(&script, &graph).unwrap();
     let args = concat_pad_script_args(&script, &good, &joined, &encode_settings());
     assert!(!args.iter().any(|arg| arg == "-filter_complex" || arg.contains("setsar=")));
-    let status = Command::new(&bin)
+    let status = command(&bin)
         .args(&args)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -131,7 +131,7 @@ fn odd_canvas_is_even_and_twenty_nine_segments_join_from_a_script() {
         "{}",
         String::from_utf8_lossy(&status.stderr)
     );
-    let probe = Command::new(&bin)
+    let probe = command(&bin)
         .args(duration_probe_args(&joined))
         .output()
         .unwrap();

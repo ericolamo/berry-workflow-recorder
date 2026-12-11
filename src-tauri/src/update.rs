@@ -77,7 +77,7 @@ pub fn open_in_browser(url: &str) -> Result<(), String> {
     }
     #[cfg(target_os = "macos")]
     {
-        return std::process::Command::new("open")
+        return recorder_core::command("open")
             .arg(url)
             .spawn()
             .map(|_| ())

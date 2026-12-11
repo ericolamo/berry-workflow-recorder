@@ -307,6 +307,300 @@ fn contains_tag(bytes: &[u8], tags: &[&[u8]]) -> bool {
     tags.iter().any(|tag| bytes.windows(tag.len()).any(|window| window == *tag))
 }
 
+/// Duration in seconds from the MP4 boxes, without starting FFmpeg.
+///
+/// A faststart file uses `mvhd`. A fragmented segment (`empty_moov`) leaves
+/// that duration at 0, so the sample durations in each `trun` are summed
+/// with the `mdhd` timescale. `None` means the container did not say.
+pub fn mp4_duration_secs(path: &Path) -> Option<f64> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len < 16 {
+        return None;
+    }
+    let mut state = DurationState::default();
+    scan_boxes(&mut file, 0, len, &mut state, 0);
+    state.seconds()
+}
+
+#[derive(Default)]
+struct DurationState {
+    movie_timescale: u32,
+    movie_duration: u64,
+    media_timescale: u32,
+    fragment_duration: u64,
+    trex: Vec<(u32, u32)>,
+    sample_ticks: u64,
+}
+
+impl DurationState {
+    fn seconds(&self) -> Option<f64> {
+        if self.movie_timescale > 0 && self.movie_duration > 0 {
+            return Some(self.movie_duration as f64 / f64::from(self.movie_timescale));
+        }
+        if self.media_timescale > 0 && self.sample_ticks > 0 {
+            return Some(self.sample_ticks as f64 / f64::from(self.media_timescale));
+        }
+        if self.movie_timescale > 0 && self.fragment_duration > 0 {
+            return Some(self.fragment_duration as f64 / f64::from(self.movie_timescale));
+        }
+        None
+    }
+
+    fn trex_duration(&self, track: u32) -> u32 {
+        self.trex
+            .iter()
+            .find(|(id, _)| *id == track)
+            .map(|(_, duration)| *duration)
+            .unwrap_or(0)
+    }
+}
+
+const MP4_CONTAINERS: [[u8; 4]; 9] = [
+    *b"moov", *b"trak", *b"mdia", *b"minf", *b"stbl", *b"mvex", *b"edts", *b"dinf", *b"udta",
+];
+
+fn scan_boxes(file: &mut File, start: u64, end: u64, state: &mut DurationState, depth: u32) {
+    if depth > 16 {
+        return;
+    }
+    let mut pos = start;
+    while pos + 8 <= end {
+        let Some((header, size, kind)) = read_box_header(file, pos, end) else {
+            return;
+        };
+        let body = pos + header;
+        let next = pos + size;
+        if &kind == b"moof" {
+            scan_moof(file, body, next, state, depth + 1);
+        } else if MP4_CONTAINERS.iter().any(|name| name == &kind) {
+            scan_boxes(file, body, next, state, depth + 1);
+        } else if &kind == b"mvhd" {
+            if let Some((timescale, duration)) = read_media_time(file, body, next) {
+                state.movie_timescale = timescale;
+                state.movie_duration = duration;
+            }
+        } else if &kind == b"mdhd" && state.media_timescale == 0 {
+            if let Some((timescale, _)) = read_media_time(file, body, next) {
+                if timescale > 0 {
+                    state.media_timescale = timescale;
+                }
+            }
+        } else if &kind == b"mehd" {
+            if let Some(duration) = read_mehd(file, body, next) {
+                state.fragment_duration = duration;
+            }
+        } else if &kind == b"trex" {
+            if let Some(entry) = read_trex(file, body, next) {
+                state.trex.push(entry);
+            }
+        }
+        pos = next;
+    }
+}
+
+fn scan_moof(file: &mut File, start: u64, end: u64, state: &mut DurationState, depth: u32) {
+    if depth > 16 {
+        return;
+    }
+    let mut pos = start;
+    while pos + 8 <= end {
+        let Some((header, size, kind)) = read_box_header(file, pos, end) else {
+            return;
+        };
+        let body = pos + header;
+        let next = pos + size;
+        if &kind == b"traf" {
+            scan_traf(file, body, next, state, depth + 1);
+        }
+        pos = next;
+    }
+}
+
+fn scan_traf(file: &mut File, start: u64, end: u64, state: &mut DurationState, depth: u32) {
+    if depth > 16 {
+        return;
+    }
+    let mut pos = start;
+    let mut track = 0u32;
+    let mut default_duration = 0u32;
+    while pos + 8 <= end {
+        let Some((header, size, kind)) = read_box_header(file, pos, end) else {
+            return;
+        };
+        let body = pos + header;
+        let next = pos + size;
+        if &kind == b"tfhd" {
+            if let Some((id, duration)) = read_tfhd(file, body, next) {
+                track = id;
+                default_duration = duration;
+            }
+            if default_duration == 0 {
+                default_duration = state.trex_duration(track);
+            }
+        } else if &kind == b"trun" {
+            let fallback = if default_duration > 0 {
+                default_duration
+            } else {
+                state.trex_duration(track)
+            };
+            if let Some(ticks) = read_trun_ticks(file, body, next, fallback) {
+                state.sample_ticks = state.sample_ticks.saturating_add(ticks);
+            }
+        }
+        pos = next;
+    }
+}
+
+fn read_box_header(file: &mut File, pos: u64, end: u64) -> Option<(u64, u64, [u8; 4])> {
+    let mut hdr = [0u8; 16];
+    if !read_at(file, pos, &mut hdr[..8]) {
+        return None;
+    }
+    let mut size = u64::from(u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]));
+    let kind = [hdr[4], hdr[5], hdr[6], hdr[7]];
+    let mut header = 8u64;
+    if size == 1 {
+        if !read_at(file, pos + 8, &mut hdr[..8]) {
+            return None;
+        }
+        size = u64::from_be_bytes(hdr[..8].try_into().ok()?);
+        header = 16;
+    } else if size == 0 {
+        size = end - pos;
+    }
+    if size < header || pos.saturating_add(size) > end {
+        return None;
+    }
+    Some((header, size, kind))
+}
+
+fn read_at(file: &mut File, pos: u64, buf: &mut [u8]) -> bool {
+    file.seek(SeekFrom::Start(pos)).is_ok() && file.read_exact(buf).is_ok()
+}
+
+fn read_media_time(file: &mut File, start: u64, end: u64) -> Option<(u32, u64)> {
+    let available = end.saturating_sub(start).min(32) as usize;
+    if available < 20 {
+        return None;
+    }
+    let mut buf = [0u8; 32];
+    if !read_at(file, start, &mut buf[..available]) {
+        return None;
+    }
+    let version = buf[0];
+    if version == 0 {
+        let timescale = u32::from_be_bytes(buf[12..16].try_into().ok()?);
+        let duration = u64::from(u32::from_be_bytes(buf[16..20].try_into().ok()?));
+        Some((timescale, duration))
+    } else if version == 1 && available >= 32 {
+        let timescale = u32::from_be_bytes(buf[20..24].try_into().ok()?);
+        let duration = u64::from_be_bytes(buf[24..32].try_into().ok()?);
+        Some((timescale, duration))
+    } else {
+        None
+    }
+}
+
+fn read_mehd(file: &mut File, start: u64, end: u64) -> Option<u64> {
+    let available = end.saturating_sub(start).min(16) as usize;
+    if available < 8 {
+        return None;
+    }
+    let mut buf = [0u8; 16];
+    if !read_at(file, start, &mut buf[..available]) {
+        return None;
+    }
+    if buf[0] == 1 {
+        if available < 12 {
+            return None;
+        }
+        Some(u64::from_be_bytes(buf[4..12].try_into().ok()?))
+    } else {
+        Some(u64::from(u32::from_be_bytes(buf[4..8].try_into().ok()?)))
+    }
+}
+
+fn read_trex(file: &mut File, start: u64, end: u64) -> Option<(u32, u32)> {
+    if end.saturating_sub(start) < 20 {
+        return None;
+    }
+    let mut buf = [0u8; 20];
+    if !read_at(file, start, &mut buf) {
+        return None;
+    }
+    // version/flags, track_ID, default_sample_description_index, default_sample_duration
+    let track = u32::from_be_bytes(buf[4..8].try_into().ok()?);
+    let duration = u32::from_be_bytes(buf[12..16].try_into().ok()?);
+    Some((track, duration))
+}
+
+fn read_tfhd(file: &mut File, start: u64, end: u64) -> Option<(u32, u32)> {
+    let available = end.saturating_sub(start).min(32) as usize;
+    if available < 8 {
+        return None;
+    }
+    let mut buf = [0u8; 32];
+    if !read_at(file, start, &mut buf[..available]) {
+        return None;
+    }
+    let flags = u32::from_be_bytes([0, buf[1], buf[2], buf[3]]);
+    let track = u32::from_be_bytes(buf[4..8].try_into().ok()?);
+    let mut offset = 8usize;
+    if flags & 0x0000_0001 != 0 {
+        offset += 8;
+    }
+    if flags & 0x0000_0002 != 0 {
+        offset += 4;
+    }
+    let duration = if flags & 0x0000_0008 != 0 && offset + 4 <= available {
+        u32::from_be_bytes(buf[offset..offset + 4].try_into().ok()?)
+    } else {
+        0
+    };
+    Some((track, duration))
+}
+
+fn read_trun_ticks(file: &mut File, start: u64, end: u64, default_duration: u32) -> Option<u64> {
+    let len = end.saturating_sub(start);
+    if len < 8 || len > 8 * 1024 * 1024 {
+        return None;
+    }
+    let mut buf = vec![0u8; len as usize];
+    if !read_at(file, start, &mut buf) {
+        return None;
+    }
+    let flags = u32::from_be_bytes([0, buf[1], buf[2], buf[3]]);
+    let count = u32::from_be_bytes(buf[4..8].try_into().ok()?);
+    if count > 1_000_000 {
+        return None;
+    }
+    if flags & 0x0000_0100 == 0 {
+        return Some(u64::from(default_duration).saturating_mul(u64::from(count)));
+    }
+    let mut offset = 8usize;
+    if flags & 0x0000_0001 != 0 {
+        offset += 4;
+    }
+    if flags & 0x0000_0004 != 0 {
+        offset += 4;
+    }
+    let stride = 4
+        + if flags & 0x0000_0200 != 0 { 4 } else { 0 }
+        + if flags & 0x0000_0400 != 0 { 4 } else { 0 }
+        + if flags & 0x0000_0800 != 0 { 4 } else { 0 };
+    let mut ticks = 0u64;
+    for index in 0..count as usize {
+        let at = offset + index * stride;
+        if at + 4 > buf.len() {
+            break;
+        }
+        let duration = u32::from_be_bytes(buf[at..at + 4].try_into().ok()?);
+        ticks = ticks.saturating_add(u64::from(duration));
+    }
+    Some(ticks)
+}
+
 pub fn read_manifest(path: &Path) -> Result<Manifest, SessionError> {
     let text = fs::read(path)?;
     Ok(serde_json::from_slice(&text)?)
@@ -567,5 +861,87 @@ mod tests {
 
         remove_session_dir(&dir).unwrap();
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn duration_comes_from_mvhd_or_from_fragment_samples() {
+        let dir = scratch();
+        let fast = dir.join("fast.mp4");
+        let mut bytes = iso_box(b"ftyp", b"isom");
+        bytes.extend(iso_box(b"moov", &iso_box(b"mvhd", &time_v0(1000, 4000))));
+        fs::write(&fast, &bytes).unwrap();
+        assert!((mp4_duration_secs(&fast).unwrap() - 4.0).abs() < 0.001);
+
+        let frag = dir.join("frag.mp4");
+        let mut moov = iso_box(b"mvhd", &time_v0(1000, 0));
+        moov.extend(iso_box(
+            b"trak",
+            &iso_box(b"mdia", &iso_box(b"mdhd", &time_v0(16_384, 0))),
+        ));
+        let mut tfhd = vec![0, 0, 0, 0x08];
+        tfhd.extend_from_slice(&1u32.to_be_bytes());
+        tfhd.extend_from_slice(&16_384u32.to_be_bytes());
+        let mut trun = vec![0, 0, 0, 0];
+        trun.extend_from_slice(&4u32.to_be_bytes());
+        let traf = {
+            let mut body = iso_box(b"tfhd", &tfhd);
+            body.extend(iso_box(b"trun", &trun));
+            iso_box(b"traf", &body)
+        };
+        let mut file = iso_box(b"ftyp", b"isom");
+        file.extend(iso_box(b"moov", &moov));
+        file.extend(iso_box(b"moof", &traf));
+        fs::write(&frag, &file).unwrap();
+        assert!((mp4_duration_secs(&frag).unwrap() - 4.0).abs() < 0.001);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fragmented_ffmpeg_duration_is_read_from_the_file() {
+        let dir = scratch();
+        let path = dir.join("seg.mp4");
+        let status = crate::command("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=16x16:r=1",
+                "-frames:v",
+                "4",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-an",
+                "-movflags",
+                "+frag_keyframe+empty_moov+default_base_moof",
+            ])
+            .arg(&path)
+            .status();
+        let Ok(status) = status else {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        };
+        if !status.success() {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let secs = mp4_duration_secs(&path).unwrap_or(0.0);
+        assert!((secs - 4.0).abs() < 0.05, "parsed {secs}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn time_v0(timescale: u32, duration: u32) -> Vec<u8> {
+        let mut bytes = vec![0u8; 20];
+        bytes[12..16].copy_from_slice(&timescale.to_be_bytes());
+        bytes[16..20].copy_from_slice(&duration.to_be_bytes());
+        bytes
     }
 }

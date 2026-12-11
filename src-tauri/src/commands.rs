@@ -471,17 +471,15 @@ fn open_target(path: &Path, file: bool) -> Result<(), String> {
         if file {
             return open_with_shell(path);
         }
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new("explorer")
+        recorder_core::command("explorer")
             .arg(path)
-            .creation_flags(0x0800_0000)
             .spawn()
             .map_err(|err| err.to_string())?;
     }
     #[cfg(target_os = "macos")]
     {
         let _ = file;
-        std::process::Command::new("open")
+        recorder_core::command("open")
             .arg(path)
             .spawn()
             .map_err(|err| err.to_string())?;

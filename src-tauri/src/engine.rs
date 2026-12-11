@@ -11,19 +11,17 @@ use crate::settings_file;
 use crate::ui;
 use chrono::Local;
 use recorder_core::{
-    apply_power, bytes_needed_to_finish, concat_args, concat_attempts, concat_pad_script_args,
-    concat_script, decide_recovery,
-    deliver_recording, displays_changed, duration_is_acceptable, duration_probe_args,
-    encode_segment_args, estimate_8h_bytes, estimate_bytes, fallback_folders, ffmpeg_error_summary,
-    handles_changed, keep_waiting_for_encoder, merge_notices, pace_is_behind, stable_long_enough,
-    included_inputs, join_batches, join_plan, layout_monitors, list_segment_names,
-    mp4_looks_finalized, normalize_segment_args, pad_filter_graph,
-    parse_media_duration, probe_args, read_manifest, read_published_marker, recording_file,
-    reencode_scale_args,
-    refresh_needed, remove_session_dir, render_frame, resolve_ffmpeg, scaled_output, segment_fault,
-    segment_name, should_quarantine, unique_session_name, utc_session_id, wall_from_offset,
-    write_manifest, write_published_marker, Delivery, EncodeSettings, FolderRole, Fps, HoldState,
-    PowerEvent,
+    apply_power, bytes_needed_to_finish, command, concat_args, concat_attempts,
+    concat_pad_script_args, concat_script, decide_recovery, deliver_recording, displays_changed,
+    duration_is_acceptable, duration_probe_args, encode_segment_args, estimate_8h_bytes,
+    estimate_bytes, fallback_folders, ffmpeg_error_summary, handles_changed,
+    keep_waiting_for_encoder, merge_notices, pace_is_behind, stable_long_enough, included_inputs,
+    join_batches, join_plan, layout_monitors, list_segment_names, mp4_duration_secs,
+    mp4_looks_finalized, normalize_segment_args, pad_filter_graph, parse_media_duration,
+    read_manifest, read_published_marker, recording_file, reencode_scale_args, refresh_needed,
+    remove_session_dir, render_frame, resolve_ffmpeg, scaled_output, segment_fault, segment_name,
+    should_quarantine, unique_session_name, utc_session_id, wall_from_offset, write_manifest,
+    write_published_marker, Delivery, EncodeSettings, FolderRole, Fps, HoldState, PowerEvent,
     FramePixels, JoinPlan, JoinedFile, Layout, Manifest, MonitorRecord, OutputLimits,
     RecoveryAction, RecoveryInput, SegmentFault, SegmentNote, SegmentReadability, StdPlacement,
     JOINED_FILE_NAME, JOIN_BATCH, PLACEHOLDER_EDGE, SEGMENT_DURATION,
@@ -31,7 +29,7 @@ use recorder_core::{
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command as Proc, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -639,6 +637,10 @@ fn concat_segments(ffmpeg: &Path, dir: &Path, names: &[String]) -> Result<(), St
         }
     }
     let _ = fs::remove_file(&joined);
+    // `segment_fault` already drops empty and unfinished pieces. Launching
+    // ffmpeg once per segment here only to decode a tenth of a second, and
+    // again to print the duration, is what flashed a console for every piece
+    // when the app opened. Duration is read from the MP4 boxes instead.
     let mut usable = Vec::new();
     for name in names {
         let path = dir.join(name);
@@ -646,10 +648,7 @@ fn concat_segments(ffmpeg: &Path, dir: &Path, names: &[String]) -> Result<(), St
             log(&format!("skipping {name}: {}", fault_label(fault)));
             continue;
         }
-        match run_ffmpeg(ffmpeg, &probe_args(&path)) {
-            Ok(_) => usable.push(name.clone()),
-            Err(err) => log(&format!("skipping {name}: {err}")),
-        }
+        usable.push(name.clone());
     }
     if usable.is_empty() {
         return Err("could not join the segments. no piece could be read".into());
@@ -852,7 +851,12 @@ fn normalize_concat(
 }
 
 fn media_duration(ffmpeg: &Path, path: &Path) -> Option<f64> {
-    let output = Proc::new(ffmpeg)
+    if let Some(secs) = mp4_duration_secs(path) {
+        if secs > 0.0 {
+            return Some(secs);
+        }
+    }
+    let output = command(ffmpeg)
         .args(duration_probe_args(path))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -863,18 +867,13 @@ fn media_duration(ffmpeg: &Path, path: &Path) -> Option<f64> {
 }
 
 fn run_ffmpeg(ffmpeg: &Path, args: &[String]) -> Result<(), String> {
-    let mut command = Proc::new(ffmpeg);
-    command
+    let mut child_cmd = command(ffmpeg);
+    child_cmd
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-    let child = command
+    let child = child_cmd
         .spawn()
         .map_err(|err| format!("could not run the encoder: {err}"))?;
     let pid = child.id();
@@ -1185,17 +1184,11 @@ impl Active {
         );
         let stderr_path = self.dir.join(format!("{name}.log"));
         let stderr = File::create(&stderr_path).map_err(|err| err.to_string())?;
-        let mut proc = Proc::new(ffmpeg);
-        proc.args(&args)
+        let child = command(ffmpeg)
+            .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::from(stderr));
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            proc.creation_flags(0x0800_0000);
-        }
-        let child = proc
+            .stderr(Stdio::from(stderr))
             .spawn()
             .map_err(|err| format!("Could not start the encoder: {err}"))?;
         crate::instance::track_child(child.id());
