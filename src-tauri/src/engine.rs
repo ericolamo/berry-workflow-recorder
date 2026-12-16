@@ -11,18 +11,20 @@ use crate::settings_file;
 use crate::ui;
 use chrono::Local;
 use recorder_core::{
-    bytes_needed_to_finish, bytes_needed_to_reencode, command, concat_args,
-    concat_attempts, concat_pad_script_args, concat_script, decide_recovery, deliver_recording,
-    displays_changed, duration_is_acceptable, duration_probe_args, encode_segment_args,
-    estimate_8h_bytes, estimate_bytes, explicit_resume, fallback_folders, ffmpeg_error_summary,
-    handles_changed, keep_waiting_for_encoder, merge_notices, pace_is_behind, stable_long_enough,
+    black_frames_force_refresh, bytes_needed_to_finish, bytes_needed_to_reencode, command,
+    concat_args, concat_attempts, concat_pad_script_args, concat_script, decide_recovery,
+    deliver_recording, displays_changed, duration_is_acceptable, duration_probe_args,
+    encode_segment_args, encoder_fault_ends_session, estimate_8h_bytes, estimate_bytes,
+    explicit_resume, fallback_folders, ffmpeg_error_summary, handles_changed, hold_reason,
+    keep_waiting_for_encoder, merge_notices, pace_is_behind, stable_long_enough,
+    woke_from_long_gap,
     included_inputs, join_batches, join_plan, layout_monitors, list_segment_names,
     mp4_duration_secs, mp4_looks_finalized, normalize_segment_args, pad_filter_graph,
     parse_media_duration, parse_segment_index, quit_should_join, read_manifest,
     read_published_marker, recording_file, reencode_scale_args, refresh_needed, remove_session_dir,
     render_frame, resolve_ffmpeg, scaled_output, segment_fault, segment_fault_timed, segment_name,
     should_auto_join, unique_session_name, utc_session_id, wall_from_offset, write_manifest,
-    write_published_marker, Delivery, EncodeSettings, FolderRole, Fps, OsPower, PowerFlags,
+    write_published_marker, Delivery, EncodeSettings, FolderRole, Fps, PowerFlags,
     FramePixels, JoinPlan, JoinedFile, Layout, Manifest, MonitorRecord, OutputLimits,
     RecoveryAction, RecoveryInput, ResumeChoice, SegmentFault, SegmentNote, SegmentReadability,
     StdPlacement, JOINED_FILE_NAME, JOIN_BATCH, PLACEHOLDER_EDGE, SEGMENT_DURATION,
@@ -95,6 +97,15 @@ struct Active {
     frames_sent: u32,
     single_fail: u32,
     last_perm: Instant,
+    /// Capture returned no frames. Invalid handles during standby look like this.
+    empty_grabs: u32,
+    /// Set when we paused ourselves (power, capture loss, or a clock jump) and
+    /// should open the next segment of this same session.
+    capture_held: bool,
+    resume_not_before: Option<Instant>,
+    last_frame_at: Instant,
+    seen_suspend: u64,
+    reopen_failures: u32,
 }
 
 pub fn run(app: AppHandle, rx: Receiver<Command>) {
@@ -183,6 +194,7 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
             },
             Some(Command::Pause) => {
                 if let Some(session) = active.as_mut() {
+                    log("paused: user");
                     session.user_paused = true;
                     session.paused = true;
                     session.fold_elapsed();
@@ -203,10 +215,11 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
                         disk_low,
                     )
                 });
-                let resume_error = if let Some(ResumeChoice::StayPaused { power, disk }) = decision {
+                let resume_error: Option<(PathBuf, String)> = if let Some(ResumeChoice::StayPaused { power, disk }) = decision {
                     if let Some(session) = active.as_mut() {
                         session.power = power;
                         session.system_held = power.held();
+                        log(&format!("resume refused: {}", hold_reason(power)));
                     }
                     post(
                         app,
@@ -227,44 +240,62 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
                     }
                     session.disk_held = false;
                     session.user_paused = false;
+                    session.capture_held = false;
+                    session.resume_not_before = None;
                     session.paused = false;
                     if session.poll_displays(&ffmpeg).unwrap_or(false) {
                         post(app, Note::Live);
                     }
-                    if session.segment.is_none() {
+                    if session.paused {
+                        None
+                    } else if session.segment.is_none() {
                         match session.open_and_write(&ffmpeg) {
                             Ok(()) => {
+                                log("resumed: user");
                                 session.stretch = Some(Instant::now());
                                 session.next_frame = Instant::now() + session.frame_interval;
+                                session.last_frame_at = Instant::now();
                                 session.sync_live(Phase::Recording);
                                 post(app, Note::Phase(Phase::Recording));
                                 None
                             }
-                            Err(message) => Some((session.dir.clone(), message)),
+                            Err(message) => {
+                                log(&format!(
+                                    "resume open failed ({message}); keeping the session"
+                                ));
+                                session.paused = true;
+                                session.capture_held = true;
+                                session.resume_not_before =
+                                    Some(Instant::now() + Duration::from_secs(3));
+                                let _ = session.close_segment();
+                                session.sync_live(Phase::Paused);
+                                post(app, Note::Phase(Phase::Paused));
+                                post(
+                                    app,
+                                    Note::Info {
+                                        title: crate::i18n::t("status.paused"),
+                                        body: message,
+                                    },
+                                );
+                                None
+                            }
                         }
                     } else {
+                        log("resumed: user");
+                        session.stretch = Some(Instant::now());
+                        session.last_frame_at = Instant::now();
+                        session.sync_live(Phase::Recording);
+                        post(app, Note::Phase(Phase::Recording));
                         None
                     }
                 } else {
                     None
                 };
-                if let Some((dir, message)) = resume_error {
-                    let (save_dir, pattern, computer) = active
-                        .as_ref()
-                        .map(|session| {
-                            (
-                                session.save_dir.clone(),
-                                session.filename_pattern.clone(),
-                                session.computer.clone(),
-                            )
-                        })
-                        .unwrap_or_else(current_target);
-                    active = None;
-                    finish_and_report(app, &ffmpeg, &dir, &save_dir, &pattern, &computer, &message);
-                }
+                let _ = resume_error;
             }
             Some(Command::Stop) => {
                 if let Some(mut session) = active.take() {
+                    log("stop: user");
                     session.fold_elapsed();
                     session.sync_live(Phase::Saving);
                     post(app, Note::Phase(Phase::Saving));
@@ -305,6 +336,7 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
                 }
             }
             Some(Command::Quit) => {
+                log("quit: user");
                 if let Some(mut session) = active.take() {
                     session.fold_elapsed();
                     session.sync_live(Phase::Saving);
@@ -325,13 +357,13 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
                 break;
             }
             None => {
-                let failure =                     if let Some(session) = active.as_mut() {
+                let failure = if let Some(session) = active.as_mut() {
                     if session.last_perm.elapsed() >= Duration::from_secs(30) {
                         session.last_perm = Instant::now();
                         if !crate::permission::screen_recording_allowed() {
-                            let _ = session.close_segment();
-                            session.paused = true;
-                            session.sync_live(Phase::Paused);
+                            session.capture_held = false;
+                            session.resume_not_before = None;
+                            session.pause_same_session("screen recording permission");
                             post(
                                 app,
                                 Note::Info {
@@ -343,10 +375,10 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
                         }
                     }
                     if disk_is_low(&session.dir, session.bytes_per_frame) && !session.disk_held {
-                        let _ = session.close_segment();
                         session.disk_held = true;
-                        session.paused = true;
-                        session.sync_live(Phase::Paused);
+                        session.capture_held = false;
+                        session.resume_not_before = None;
+                        session.pause_same_session("low disk");
                         post(
                             app,
                             Note::Info {
@@ -357,58 +389,126 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
                         post(app, Note::Phase(Phase::Paused));
                     }
                     if let Some(flags) = session.take_power_change() {
-                        let _ = session.apply_power_flags(&ffmpeg, flags);
-                        let phase = if session.paused {
-                            Phase::Paused
+                        if session.apply_power_flags(flags) {
+                            post(app, Note::Phase(Phase::Paused));
+                            post(app, Note::Live);
+                        }
+                    }
+                    let suspend_gen = crate::displays::suspend_generation();
+                    let suspend_edge = suspend_gen != session.seen_suspend;
+                    session.seen_suspend = suspend_gen;
+                    let gap = suspend_edge
+                        || woke_from_long_gap(
+                            session.last_frame_at.elapsed(),
+                            session.frame_interval,
+                        );
+                    if !session.paused
+                        && (gap || black_frames_force_refresh(session.empty_grabs))
+                    {
+                        let reason = if gap {
+                            "suspend gap (same session)"
                         } else {
-                            Phase::Recording
+                            "capture failed (same session)"
                         };
-                        post(app, Note::Phase(phase));
+                        session.capture_held = true;
+                        session.resume_not_before = Some(Instant::now() + Duration::from_secs(2));
+                        session.pause_same_session(reason);
+                        post(app, Note::Phase(Phase::Paused));
+                    }
+                    if session.try_resume(&ffmpeg) {
+                        post(app, Note::Phase(Phase::Recording));
                         post(app, Note::Live);
                     }
-                    match session.poll_displays(&ffmpeg) {
-                        Ok(true) => post(app, Note::Live),
-                        Ok(false) => {}
-                        Err(message) => log(&format!("displays: {message}")),
+                    let was_paused = session.paused;
+                    if !session.paused {
+                        match session.poll_displays(&ffmpeg) {
+                            Ok(true) => post(app, Note::Live),
+                            Ok(false) => {}
+                            Err(message) => log(&format!("displays: {message}")),
+                        }
                     }
-                    if session.segment.is_none() || Instant::now() < session.next_frame {
+                    if !was_paused && session.paused {
+                        post(app, Note::Phase(Phase::Paused));
+                    }
+                    if !session.paused && session.segment.is_none() {
+                        session.capture_held = true;
+                        session.resume_not_before = Some(Instant::now() + Duration::from_secs(1));
+                        session.pause_same_session("encoder is not running (same session)");
+                        post(app, Note::Phase(Phase::Paused));
+                    }
+                    if session.paused || session.segment.is_none() || Instant::now() < session.next_frame
+                    {
                         None
                     } else {
-                    match session.write_frame() {
-                        Err(message) => {
-                            log(&format!("frame: {message}"));
-                            let _ = session.close_segment();
-                            Some((
-                                session.dir.clone(),
-                                format!(
-                                    "{}\n\n{message}",
-                                    crate::i18n::t("encoder.stopped")
-                                ),
-                            ))
-                        }
-                        Ok(())
-                            if session.segment.as_ref().is_some_and(|segment| {
-                                segment.started.elapsed() >= SEGMENT_DURATION
-                            }) =>
-                        {
-                            if let Err(message) = session.close_segment() {
-                                log(&format!("rotate close: {message}"));
+                        match session.write_frame() {
+                            Err(message) => {
+                                let ends = encoder_fault_ends_session(
+                                    session.power.held() || session.capture_held,
+                                    session.empty_grabs > 0,
+                                    gap,
+                                );
+                                log(&format!("frame: {message}"));
+                                let _ = session.close_segment();
+                                if ends {
+                                    log(&format!("auto-stop: {message}"));
+                                    Some((
+                                        session.dir.clone(),
+                                        format!(
+                                            "{}\n\n{message}",
+                                            crate::i18n::t("encoder.stopped")
+                                        ),
+                                    ))
+                                } else {
+                                    session.capture_held = true;
+                                    session.resume_not_before =
+                                        Some(Instant::now() + Duration::from_secs(3));
+                                    session.pause_same_session(&format!(
+                                        "encoder interrupted ({message})"
+                                    ));
+                                    post(app, Note::Phase(Phase::Paused));
+                                    None
+                                }
                             }
-                            if let Err(message) = session.open_and_write(&ffmpeg) {
-                                Some((session.dir.clone(), message))
-                            } else {
-                                session.next_frame = Instant::now() + session.frame_interval;
+                            Ok(())
+                                if session.segment.as_ref().is_some_and(|segment| {
+                                    segment.started.elapsed() >= SEGMENT_DURATION
+                                }) =>
+                            {
+                                if let Err(message) = session.close_segment() {
+                                    log(&format!("rotate close: {message}"));
+                                }
+                                if let Err(message) = session.open_and_write(&ffmpeg) {
+                                    let ends = encoder_fault_ends_session(
+                                        session.power.held() || session.capture_held,
+                                        session.empty_grabs > 0,
+                                        gap,
+                                    );
+                                    if ends {
+                                        log(&format!("auto-stop: {message}"));
+                                        Some((session.dir.clone(), message))
+                                    } else {
+                                        session.capture_held = true;
+                                        session.resume_not_before =
+                                            Some(Instant::now() + Duration::from_secs(3));
+                                        session.pause_same_session(&format!(
+                                            "could not open the next segment ({message})"
+                                        ));
+                                        post(app, Note::Phase(Phase::Paused));
+                                        None
+                                    }
+                                } else {
+                                    session.next_frame = Instant::now() + session.frame_interval;
+                                    None
+                                }
+                            }
+                            Ok(()) => {
+                                session.next_frame += session.frame_interval;
+                                if session.next_frame < Instant::now() {
+                                    session.next_frame = Instant::now() + session.frame_interval;
+                                }
                                 None
                             }
                         }
-                        Ok(()) => {
-                            session.next_frame += session.frame_interval;
-                            if session.next_frame < Instant::now() {
-                                session.next_frame = Instant::now() + session.frame_interval;
-                            }
-                            None
-                        }
-                    }
                     }
                 } else {
                     None
@@ -1409,6 +1509,12 @@ impl Active {
             frames_sent: 0,
             single_fail: 0,
             last_perm: Instant::now(),
+            empty_grabs: 0,
+            capture_held: false,
+            resume_not_before: None,
+            last_frame_at: Instant::now(),
+            seen_suspend: crate::displays::suspend_generation(),
+            reopen_failures: 0,
         };
         if session.power.held() {
             session.system_held = true;
@@ -1481,6 +1587,9 @@ impl Active {
     }
 
     fn poll_displays(&mut self, ffmpeg: &Path) -> Result<bool, String> {
+        if self.paused || self.power.held() {
+            return Ok(false);
+        }
         let _ = crate::displays::take_dirty();
         let Ok(observed) = Desktop::list() else {
             return Ok(false);
@@ -1507,7 +1616,10 @@ impl Active {
             }
         };
         if desktop.descriptions().is_empty() {
-            return self.use_placeholder(ffmpeg, desktop);
+            self.capture_held = true;
+            self.resume_not_before = Some(Instant::now() + Duration::from_secs(3));
+            self.pause_same_session("no displays (same session)");
+            return Ok(false);
         }
         desktop.exclude(&self.excluded);
         let changed = displays_changed(self.desktop.descriptions(), desktop.descriptions())
@@ -1545,65 +1657,114 @@ impl Active {
         }
     }
 
-    fn apply_power_flags(&mut self, ffmpeg: &Path, next: PowerFlags) -> Result<bool, String> {
-        let was_held = self.power.held();
+    fn apply_power_flags(&mut self, next: PowerFlags) -> bool {
+        let previous = self.power;
+        if previous == next {
+            return false;
+        }
+        let was_held = previous.held();
         self.power = next;
-        let held = self.power.held();
+        let held = next.held();
         self.system_held = held;
         if held && !was_held {
-            let _ = self.close_segment();
-            self.paused = true;
-            self.sync_live(Phase::Paused);
+            self.resume_not_before = None;
             live::set_lock_hold(true);
-            return Ok(true);
+            self.pause_same_session(&format!("{} (same session)", hold_reason(next)));
+            return true;
+        }
+        if held && hold_reason(previous) != hold_reason(next) {
+            log(&format!("still paused: {}", hold_reason(next)));
         }
         if !held && was_held && !self.user_paused && !self.disk_held {
-            self.paused = false;
-            self.black_streak = 0;
-            self.rebound_for_black = false;
-            self.single_fail = 0;
-            live::set_lock_hold(false);
-            if self.segment.is_some() {
-                let _ = self.close_segment();
-            }
-            if let Ok(desktop) = Desktop::open() {
-                let _ = self.install_desktop(desktop);
-                let _ = self.open_and_write(ffmpeg);
-            }
-            self.stretch = Some(Instant::now());
-            self.sync_live(Phase::Recording);
-            return Ok(true);
+            log("power clear; resuming the same session when displays are back");
+            self.capture_held = true;
+            self.resume_not_before = Some(Instant::now() + Duration::from_secs(3));
+            return false;
         }
-        Ok(false)
+        if !held && was_held {
+            log(&format!(
+                "power clear; staying paused ({})",
+                if self.user_paused { "user" } else { "disk" }
+            ));
+        }
+        false
     }
 
-    fn use_placeholder(&mut self, ffmpeg: &Path, desktop: Desktop) -> Result<bool, String> {
-        self.desktop = desktop;
-        if self.placeholder && (self.segment.is_some() || self.paused) {
-            return Ok(false);
+    /// Close the encoder and stay on this session. A second call while already
+    /// paused does not add another log line.
+    fn pause_same_session(&mut self, reason: &str) {
+        let fresh = !self.paused || self.segment.is_some();
+        self.fold_elapsed();
+        let _ = self.close_segment();
+        self.paused = true;
+        self.sync_live(Phase::Paused);
+        if fresh {
+            log(&format!("paused: {reason}"));
         }
-        log("no displays are attached; keeping the session on a placeholder");
-        let recording = self.segment.is_some();
-        if recording {
+    }
+
+    /// Open the next segment after a pause that was not requested by the user.
+    fn try_resume(&mut self, ffmpeg: &Path) -> bool {
+        if self.user_paused || self.disk_held || self.power.held() || !self.paused {
+            return false;
+        }
+        if !self.capture_held && self.resume_not_before.is_none() {
+            return false;
+        }
+        if self.resume_not_before.is_some_and(|when| Instant::now() < when) {
+            return false;
+        }
+        match self.reopen_capture(ffmpeg) {
+            Ok(()) => {
+                self.capture_held = false;
+                self.resume_not_before = None;
+                self.reopen_failures = 0;
+                self.empty_grabs = 0;
+                self.black_streak = 0;
+                self.rebound_for_black = false;
+                self.paused = false;
+                self.system_held = false;
+                self.stretch = Some(Instant::now());
+                self.next_frame = Instant::now() + self.frame_interval;
+                self.last_frame_at = Instant::now();
+                self.sync_live(Phase::Recording);
+                live::set_lock_hold(false);
+                log("resumed: same session");
+                true
+            }
+            Err(message) => {
+                self.reopen_failures = self.reopen_failures.saturating_add(1);
+                self.capture_held = true;
+                self.paused = true;
+                let wait = if self.reopen_failures > 6 { 15 } else { 3 };
+                self.resume_not_before = Some(Instant::now() + Duration::from_secs(wait));
+                if self.reopen_failures == 1 || self.reopen_failures % 10 == 0 {
+                    log(&format!(
+                        "resume waiting ({message}); attempt {}",
+                        self.reopen_failures
+                    ));
+                }
+                false
+            }
+        }
+    }
+
+    fn reopen_capture(&mut self, ffmpeg: &Path) -> Result<(), String> {
+        if self.segment.is_some() {
             let _ = self.close_segment();
         }
-        self.placeholder = true;
-        self.black_streak = 0;
-        self.layout = Layout {
-            canvas_width: PLACEHOLDER_EDGE,
-            canvas_height: PLACEHOLDER_EDGE,
-            output_width: PLACEHOLDER_EDGE,
-            output_height: PLACEHOLDER_EDGE,
-            monitors: Vec::new(),
-        };
-        self.border_rects.clear();
-        live::set_monitors(Vec::new());
-        if recording {
-            self.open_and_write(ffmpeg)?;
-            self.next_frame = Instant::now() + self.frame_interval;
+        let desktop = Desktop::open().map_err(|_| "displays are not ready".to_string())?;
+        if desktop.descriptions().is_empty() {
+            return Err("no displays".into());
         }
-        self.sync_live(self.current_phase());
-        Ok(true)
+        self.install_desktop(desktop)?;
+        let grabbed = self.desktop.grab();
+        let expected = self.desktop.inputs().len();
+        if expected > 0 && grabbed.is_empty() {
+            return Err("capture handles are not ready".into());
+        }
+        self.open_and_write(ffmpeg)?;
+        Ok(())
     }
 
     fn retarget(&mut self, ffmpeg: &Path, desktop: Desktop) -> Result<bool, String> {
@@ -1682,6 +1843,11 @@ impl Active {
         } else {
             let grabbed = self.desktop.grab();
             let expected = self.desktop.inputs().len();
+            if expected > 0 && grabbed.is_empty() {
+                self.empty_grabs = self.empty_grabs.saturating_add(1);
+            } else {
+                self.empty_grabs = 0;
+            }
             if grabbed.len() < expected {
                 self.single_fail = self.single_fail.saturating_add(1);
             } else {
@@ -1729,6 +1895,7 @@ impl Active {
         stdin
             .flush()
             .map_err(|err| format!("encoder stopped: {err}"))?;
+        self.last_frame_at = Instant::now();
         self.touch_open_note();
         Ok(())
     }

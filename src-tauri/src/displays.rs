@@ -1,14 +1,25 @@
 //! Wake the recorder when the desk changes.
 //!
-//! Windows listens for `WM_DISPLAYCHANGE`, `WM_DEVICECHANGE`, and session
-//! lock/unlock. macOS listens for display reconfiguration. Both also set a
-//! flag the engine polls, so a missed message is caught within a second.
+//! Windows listens for `WM_DISPLAYCHANGE`, `WM_DEVICECHANGE`, session
+//! lock/unlock, classic sleep, and Modern Standby. Connected standby does not
+//! deliver `PBT_APMSUSPEND` to a normal window, but it does turn the panel off
+//! and it does notify `PowerRegisterSuspendResumeNotification`. macOS listens
+//! for display reconfiguration and lock/sleep. The engine polls the flags, so
+//! a missed message is caught within a second.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static DIRTY: AtomicBool = AtomicBool::new(false);
 static LOCKED: AtomicBool = AtomicBool::new(false);
 static SLEEPING: AtomicBool = AtomicBool::new(false);
+static DISPLAY_OFF: AtomicBool = AtomicBool::new(false);
+/// Increments each time a hold begins, including a hold that is over before
+/// the engine thread runs again after a freeze.
+static SUSPEND_GEN: AtomicU64 = AtomicU64::new(0);
+
+pub fn suspend_generation() -> u64 {
+    SUSPEND_GEN.load(Ordering::SeqCst)
+}
 
 pub fn start() {
     #[cfg(windows)]
@@ -36,17 +47,52 @@ pub fn power_flags() -> recorder_core::PowerFlags {
     recorder_core::PowerFlags {
         locked: LOCKED.load(Ordering::SeqCst),
         sleeping: SLEEPING.load(Ordering::SeqCst),
+        display_off: DISPLAY_OFF.load(Ordering::SeqCst),
     }
 }
 
-fn set_locked(locked: bool) {
-    LOCKED.store(locked, Ordering::SeqCst);
+fn note_hold_edge(now_held: bool, was_held: bool) {
+    if now_held && !was_held {
+        SUSPEND_GEN.fetch_add(1, Ordering::SeqCst);
+    }
     DIRTY.store(true, Ordering::SeqCst);
 }
 
+fn set_locked(locked: bool) {
+    let previous = LOCKED.swap(locked, Ordering::SeqCst);
+    if previous != locked {
+        note_hold_edge(locked, previous);
+        crate::logutil::log(if locked {
+            "power: lock"
+        } else {
+            "power: unlock"
+        });
+    }
+}
+
 fn set_sleeping(sleeping: bool) {
-    SLEEPING.store(sleeping, Ordering::SeqCst);
-    DIRTY.store(true, Ordering::SeqCst);
+    let previous = SLEEPING.swap(sleeping, Ordering::SeqCst);
+    if previous != sleeping {
+        note_hold_edge(sleeping, previous);
+        crate::logutil::log(if sleeping {
+            "power: sleep"
+        } else {
+            "power: wake"
+        });
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn set_display_off(off: bool) {
+    let previous = DISPLAY_OFF.swap(off, Ordering::SeqCst);
+    if previous != off {
+        note_hold_edge(off, previous);
+        crate::logutil::log(if off {
+            "power: display off"
+        } else {
+            "power: display on"
+        });
+    }
 }
 
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
@@ -66,10 +112,43 @@ mod windows {
     const PBT_APMSUSPEND: usize = 0x0004;
     const PBT_APMRESUMESUSPEND: usize = 0x0007;
     const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+    const PBT_POWERSETTINGCHANGE: usize = 0x8013;
     const WTS_SESSION_LOCK: usize = 0x7;
     const WTS_SESSION_UNLOCK: usize = 0x8;
     const NOTIFY_FOR_THIS_SESSION: u32 = 0;
     const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+    const DEVICE_NOTIFY_CALLBACK: u32 = 0x0000_0002;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    // GUID_CONSOLE_DISPLAY_STATE. 0 = off, 1 = on, 2 = dimmed.
+    const CONSOLE_DISPLAY: Guid = Guid {
+        data1: 0x6fe6_9556,
+        data2: 0x704a,
+        data3: 0x47a0,
+        data4: [0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47],
+    };
+    // GUID_SESSION_DISPLAY_STATUS. Same 0/1/2 values, for the session the
+    // recorder is running in (Modern Standby turns this off).
+    const SESSION_DISPLAY: Guid = Guid {
+        data1: 0x2b84_c20e,
+        data2: 0xad23,
+        data3: 0x4ddb,
+        data4: [0x93, 0xdb, 0x05, 0xff, 0xbd, 0x7e, 0xfc, 0xa5],
+    };
+
+    #[repr(C)]
+    struct DeviceNotifySubscribeParameters {
+        callback: Option<unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> u32>,
+        context: *mut c_void,
+    }
 
     #[repr(C)]
     struct WndClassW {
@@ -106,6 +185,17 @@ mod windows {
         fn GetMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32) -> i32;
         fn TranslateMessage(msg: *const Msg) -> i32;
         fn DispatchMessageW(msg: *const Msg) -> isize;
+        fn RegisterPowerSettingNotification(recipient: isize, guid: *const Guid, flags: u32)
+            -> isize;
+    }
+
+    #[link(name = "powrprof")]
+    extern "system" {
+        fn PowerRegisterSuspendResumeNotification(
+            flags: u32,
+            recipient: *mut DeviceNotifySubscribeParameters,
+            registration: *mut isize,
+        ) -> u32;
     }
 
     #[link(name = "wtsapi32")]
@@ -141,6 +231,10 @@ mod windows {
             && (wparam == PBT_APMRESUMESUSPEND || wparam == PBT_APMRESUMEAUTOMATIC)
         {
             super::set_sleeping(false);
+        } else if msg == WM_POWERBROADCAST && wparam == PBT_POWERSETTINGCHANGE {
+            if let Some(off) = display_off_from_setting(lparam) {
+                super::set_display_off(off);
+            }
         } else if msg == WM_DISPLAYCHANGE || msg == WM_DEVICECHANGE {
             mark();
         }
@@ -188,6 +282,13 @@ mod windows {
         if WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) == 0 {
             crate::logutil::log("display watch could not register for session lock");
         }
+        register_modern_standby();
+        if unsafe { RegisterPowerSettingNotification(hwnd, &CONSOLE_DISPLAY, 0) } == 0 {
+            crate::logutil::log("display watch could not register console display state");
+        }
+        if unsafe { RegisterPowerSettingNotification(hwnd, &SESSION_DISPLAY, 0) } == 0 {
+            crate::logutil::log("display watch could not register session display status");
+        }
         let mut msg = Msg {
             hwnd: 0,
             message: 0,
@@ -205,6 +306,66 @@ mod windows {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+
+    fn register_modern_standby() {
+        let params = Box::leak(Box::new(DeviceNotifySubscribeParameters {
+            callback: Some(on_suspend_resume),
+            context: std::ptr::null_mut(),
+        }));
+        let mut registration = 0isize;
+        let status = unsafe {
+            PowerRegisterSuspendResumeNotification(DEVICE_NOTIFY_CALLBACK, params, &mut registration)
+        };
+        if status != 0 {
+            crate::logutil::log(&format!(
+                "display watch could not register for Modern Standby ({status})"
+            ));
+        }
+    }
+
+    unsafe extern "system" fn on_suspend_resume(
+        _context: *mut c_void,
+        kind: u32,
+        _setting: *mut c_void,
+    ) -> u32 {
+        if kind == PBT_APMSUSPEND as u32 {
+            super::set_sleeping(true);
+        } else if kind == PBT_APMRESUMESUSPEND as u32 || kind == PBT_APMRESUMEAUTOMATIC as u32 {
+            super::set_sleeping(false);
+        }
+        0
+    }
+
+    fn display_off_from_setting(lparam: isize) -> Option<bool> {
+        if lparam == 0 {
+            return None;
+        }
+        unsafe {
+            let guid = &*(lparam as *const Guid);
+            if !same_guid(guid, &CONSOLE_DISPLAY) && !same_guid(guid, &SESSION_DISPLAY) {
+                return None;
+            }
+            let len_ptr = (lparam as *const u8).add(std::mem::size_of::<Guid>()) as *const u32;
+            if std::ptr::read_unaligned(len_ptr) < 4 {
+                return None;
+            }
+            let value = std::ptr::read_unaligned(
+                (lparam as *const u8).add(std::mem::size_of::<Guid>() + 4) as *const u32,
+            );
+            match value {
+                0 => Some(true),
+                1 => Some(false),
+                _ => None,
+            }
+        }
+    }
+
+    fn same_guid(left: &Guid, right: &Guid) -> bool {
+        left.data1 == right.data1
+            && left.data2 == right.data2
+            && left.data3 == right.data3
+            && left.data4 == right.data4
     }
 }
 

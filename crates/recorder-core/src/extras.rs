@@ -117,6 +117,10 @@ pub enum PowerEvent {
     Unlock,
     Suspend,
     Resume,
+    /// The console or session display turned off (Modern Standby does this
+    /// without a classic suspend message).
+    DisplayOff,
+    DisplayOn,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,12 +130,17 @@ pub enum HoldState {
     SystemHeld,
 }
 
-/// Lock and sleep are separate. Unlock does not clear sleep, and resume
-/// does not clear a lock. Either one keeps capture paused.
+/// Lock, sleep, and display-off are separate. Clearing one does not clear
+/// the others. Any of them keeps capture paused.
+///
+/// Modern Standby (connected standby) often never delivers classic
+/// `PBT_APMSUSPEND`. The panel still turns off, capture handles go invalid,
+/// and a broken encoder on wake must not be treated as "the user pressed Stop".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PowerFlags {
     pub locked: bool,
     pub sleeping: bool,
+    pub display_off: bool,
 }
 
 /// What the operating system says right now. `Unknown` means this process
@@ -186,7 +195,7 @@ pub fn quit_should_join(exit_requests: u32) -> bool {
 
 impl PowerFlags {
     pub fn held(self) -> bool {
-        self.locked || self.sleeping
+        self.locked || self.sleeping || self.display_off
     }
 
     pub fn apply(mut self, event: PowerEvent) -> Self {
@@ -195,16 +204,67 @@ impl PowerFlags {
             PowerEvent::Unlock => self.locked = false,
             PowerEvent::Suspend => self.sleeping = true,
             PowerEvent::Resume => self.sleeping = false,
+            PowerEvent::DisplayOff => self.display_off = true,
+            PowerEvent::DisplayOn => self.display_off = false,
         }
         self
     }
 }
 
+/// Short label for the log, so a later report can tell lock from sleep from
+/// the panel turning off.
+pub fn hold_reason(flags: PowerFlags) -> String {
+    let mut parts = Vec::new();
+    if flags.locked {
+        parts.push("lock");
+    }
+    if flags.sleeping {
+        parts.push("sleep");
+    }
+    if flags.display_off {
+        parts.push("display off");
+    }
+    if parts.is_empty() {
+        "clear".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// A dead encoder publishes the recording only when capture was actually
+/// running. Standby, a locked session, invalid display handles, or a long
+/// freeze (the monotonic clock jumps across Modern Standby) keep the same
+/// session open.
+pub fn encoder_fault_ends_session(
+    power_held: bool,
+    captures_failing: bool,
+    woke_from_gap: bool,
+) -> bool {
+    !(power_held || captures_failing || woke_from_gap)
+}
+
+/// True when the time since the last stored frame is too long to be a slow
+/// frame. Modern Standby freezes the process; on wake the clock has jumped.
+pub fn woke_from_long_gap(since_last_frame: Duration, frame_interval: Duration) -> bool {
+    let from_pace = frame_interval.saturating_mul(8);
+    let limit = if from_pace > Duration::from_secs(45) {
+        from_pace
+    } else {
+        Duration::from_secs(45)
+    };
+    since_last_frame > limit
+}
+
 pub fn apply_power(state: HoldState, event: PowerEvent) -> HoldState {
     match (state, event) {
         (HoldState::UserPaused, _) => HoldState::UserPaused,
-        (_, PowerEvent::Lock | PowerEvent::Suspend) => HoldState::SystemHeld,
-        (HoldState::SystemHeld, PowerEvent::Unlock | PowerEvent::Resume) => HoldState::Running,
+        (_, PowerEvent::Lock | PowerEvent::Suspend | PowerEvent::DisplayOff) => {
+            HoldState::SystemHeld
+        }
+        (
+            HoldState::SystemHeld,
+            PowerEvent::Unlock | PowerEvent::Resume | PowerEvent::DisplayOn,
+        ) => HoldState::Running,
         (other, _) => other,
     }
 }
@@ -423,7 +483,44 @@ mod tests {
         let locked = PowerFlags {
             locked: true,
             sleeping: false,
+            display_off: false,
         };
+        let display_off = PowerFlags::default().apply(PowerEvent::DisplayOff);
+        assert!(display_off.display_off && display_off.held() && !display_off.sleeping);
+        assert!(matches!(
+            explicit_resume(display_off, OsPower::Known(display_off), false, false),
+            ResumeChoice::StayPaused { disk: false, .. }
+        ));
+        assert!(matches!(
+            explicit_resume(
+                display_off,
+                OsPower::Known(PowerFlags::default()),
+                false,
+                false
+            ),
+            ResumeChoice::Resume { .. }
+        ));
+        assert!(!encoder_fault_ends_session(true, false, false));
+        assert!(!encoder_fault_ends_session(false, true, false));
+        assert!(!encoder_fault_ends_session(false, false, true));
+        assert!(encoder_fault_ends_session(false, false, false));
+        assert!(!woke_from_long_gap(
+            Duration::from_secs(30),
+            Duration::from_secs(1)
+        ));
+        assert!(woke_from_long_gap(
+            Duration::from_secs(90),
+            Duration::from_secs(1)
+        ));
+        assert_eq!(hold_reason(display_off), "display off");
+        assert_eq!(
+            hold_reason(PowerFlags {
+                locked: true,
+                sleeping: true,
+                display_off: true,
+            }),
+            "lock, sleep, display off"
+        );
         assert!(matches!(
             explicit_resume(locked, OsPower::Known(locked), true, false),
             ResumeChoice::StayPaused { disk: false, .. }

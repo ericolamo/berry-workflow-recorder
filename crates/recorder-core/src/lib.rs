@@ -20,9 +20,10 @@ pub use composite::{render_frame, CompositeError, FramePixels};
 pub use extras::{
     apply_power, automatic_resume, border_dip, border_frame, bytes_needed_to_finish,
     bytes_needed_to_reencode,
-    cloud_sync_hint, counts_as_save_failure, explicit_resume, icloud_desktop_and_documents,
-    is_app_translocated, keep_waiting_for_encoder, manifest_body_ok, may_terminate_recorded,
-    merge_notices, pace_is_behind, prefix_long_path, quit_should_join, scrap_is_old,
+    cloud_sync_hint, counts_as_save_failure, encoder_fault_ends_session, explicit_resume,
+    hold_reason, icloud_desktop_and_documents, is_app_translocated, keep_waiting_for_encoder,
+    manifest_body_ok, may_terminate_recorded, merge_notices, pace_is_behind, prefix_long_path,
+    quit_should_join, scrap_is_old, woke_from_long_gap,
     should_quarantine,
     stable_long_enough, tray_icon, HoldState, OsPower, PowerEvent, PowerFlags, RecoveryReport,
     ResumeChoice, TrayIcon,
