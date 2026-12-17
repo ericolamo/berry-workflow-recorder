@@ -2,7 +2,7 @@
 //! encoder flush, power hold, pace, tray icon, borders, and long paths.
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub fn bytes_needed_to_finish(segment_bytes: u64) -> u64 {
     segment_bytes.saturating_add(segment_bytes / 10)
@@ -245,6 +245,93 @@ pub fn encoder_fault_ends_session(
 
 /// True when the time since the last stored frame is too long to be a slow
 /// frame. Modern Standby freezes the process; on wake the clock has jumped.
+/// Longer than this between two samples means the machine was frozen (sleep,
+/// Modern Standby), not that the user was recording. The slice is dropped.
+/// Shorter stalls, including a slow segment finalize, still count.
+pub const RECORDED_GAP: Duration = Duration::from_secs(30);
+
+/// How much of `now - since` is recorded time.
+///
+/// A backwards step (the monotonic clock jumped on wake) contributes nothing.
+/// A jump longer than [`RECORDED_GAP`] is standby, not recorded time. Callers
+/// must sample often and keep the total in a plain `Duration`, so one bad
+/// sample cannot wipe the session.
+pub fn recorded_slice(since: Instant, now: Instant, max_gap: Duration) -> Duration {
+    if now < since {
+        return Duration::ZERO;
+    }
+    let delta = now.saturating_duration_since(since);
+    if delta > max_gap {
+        Duration::ZERO
+    } else {
+        delta
+    }
+}
+
+/// Recorded time for one session. Pauses freeze it. Segment breaks, a new
+/// encoder, and a resume after standby keep the same bank.
+#[derive(Clone, Debug)]
+pub struct RecordedClock {
+    banked: Duration,
+    running_since: Option<Instant>,
+}
+
+impl RecordedClock {
+    pub fn new() -> Self {
+        Self {
+            banked: Duration::ZERO,
+            running_since: None,
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running_since.is_some()
+    }
+
+    pub fn banked(&self) -> Duration {
+        self.banked
+    }
+
+    pub fn running_since(&self) -> Option<Instant> {
+        self.running_since
+    }
+
+    /// Add the sane slice since the last sample and keep running from `now`.
+    pub fn bank(&mut self, now: Instant) {
+        if let Some(since) = self.running_since {
+            self.banked = self
+                .banked
+                .saturating_add(recorded_slice(since, now, RECORDED_GAP));
+            self.running_since = Some(now);
+        }
+    }
+
+    pub fn pause(&mut self, now: Instant) {
+        self.bank(now);
+        self.running_since = None;
+    }
+
+    pub fn resume(&mut self, now: Instant) {
+        if self.running_since.is_none() {
+            self.running_since = Some(now);
+        }
+    }
+
+    pub fn read(&self, now: Instant) -> Duration {
+        self.banked.saturating_add(
+            self.running_since
+                .map(|since| recorded_slice(since, now, RECORDED_GAP))
+                .unwrap_or_default(),
+        )
+    }
+}
+
+impl Default for RecordedClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub fn woke_from_long_gap(since_last_frame: Duration, frame_interval: Duration) -> bool {
     let from_pace = frame_interval.saturating_mul(8);
     let limit = if from_pace > Duration::from_secs(45) {
@@ -513,6 +600,48 @@ mod tests {
             Duration::from_secs(1)
         ));
         assert_eq!(hold_reason(display_off), "display off");
+        let t0 = Instant::now();
+        let mut clock = RecordedClock::new();
+        clock.resume(t0);
+        clock.bank(t0 + Duration::from_secs(1));
+        clock.bank(t0 + Duration::from_secs(2));
+        assert_eq!(clock.banked(), Duration::from_secs(2));
+        // A backwards monotonic step must not wipe what was already banked.
+        clock.bank(t0);
+        assert_eq!(clock.banked(), Duration::from_secs(2));
+        assert_eq!(
+            clock.read(t0 + Duration::from_millis(400)),
+            Duration::from_secs(2) + Duration::from_millis(400)
+        );
+        // Samples every second through 90s, then a 3-hour standby jump.
+        let mut slept = RecordedClock::new();
+        slept.resume(t0);
+        let mut cursor = t0;
+        for _ in 0..90 {
+            cursor += Duration::from_secs(1);
+            slept.bank(cursor);
+        }
+        assert_eq!(slept.banked(), Duration::from_secs(90));
+        slept.bank(cursor + Duration::from_secs(3 * 3600));
+        assert_eq!(slept.banked(), Duration::from_secs(90));
+        slept.bank(cursor + Duration::from_secs(3 * 3600 + 1));
+        assert_eq!(slept.banked(), Duration::from_secs(91));
+        // Pause freezes the total. Resume after a segment break keeps adding.
+        let mut session = RecordedClock::new();
+        session.resume(t0);
+        let mut cursor = t0;
+        for _ in 0..(12 * 60) {
+            cursor += Duration::from_secs(1);
+            session.bank(cursor);
+        }
+        session.pause(cursor);
+        assert_eq!(
+            session.read(cursor + Duration::from_secs(600)),
+            Duration::from_secs(12 * 60)
+        );
+        session.resume(cursor + Duration::from_secs(600));
+        session.bank(cursor + Duration::from_secs(630));
+        assert_eq!(session.banked(), Duration::from_secs(12 * 60 + 30));
         assert_eq!(
             hold_reason(PowerFlags {
                 locked: true,

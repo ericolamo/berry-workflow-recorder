@@ -9,6 +9,7 @@ use crate::permission;
 use crate::store;
 use rfd::{MessageButtons, MessageDialog, MessageDialogResult};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use std::sync::{mpsc, Mutex};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -76,7 +77,7 @@ pub fn install(app: &AppHandle, commands: mpsc::Sender<Command>) -> tauri::Resul
     let _tray = TrayIconBuilder::with_id("main")
         .icon(Image::from_bytes(ICON_IDLE)?)
         .menu(&menu)
-        .tooltip(tooltip(Phase::Idle))
+        .tooltip(tooltip(Phase::Idle, Duration::ZERO))
         .show_menu_on_left_click(false)
         // Leave the icon untemplated so red and yellow stay visible in the menu bar.
         .on_menu_event(|app, event| handle_menu(app, event.id().as_ref()))
@@ -195,7 +196,14 @@ pub fn apply_phase(app: &AppHandle, phase: Phase) {
         if let Ok(icon) = Image::from_bytes(bytes) {
             let _ = tray.set_icon(Some(icon));
         }
-        let _ = tray.set_tooltip(Some(tooltip(phase)));
+        let _ = tray.set_tooltip(Some(tooltip(phase, crate::live::read().elapsed)));
+    }
+}
+
+pub fn refresh_clock(app: &AppHandle) {
+    let live = crate::live::read();
+    if let Some(tray) = app.tray_by_id("main") {
+        let _ = tray.set_tooltip(Some(tooltip(live.phase, live.elapsed)));
     }
 }
 
@@ -219,15 +227,27 @@ fn about_label() -> String {
     )
 }
 
-fn tooltip(phase: Phase) -> String {
+fn format_clock(elapsed: Duration) -> String {
+    let total = elapsed.as_secs();
+    let hours = total / 3600;
+    let minutes = (total % 3600) / 60;
+    let seconds = total % 60;
+    format!("{hours:02}:{minutes:02}:{seconds:02}")
+}
+
+fn tooltip(phase: Phase, elapsed: Duration) -> String {
     let state = match phase {
         Phase::Idle => crate::i18n::t("tooltip.idle"),
         Phase::Recording => crate::i18n::t("tooltip.recording"),
         Phase::Paused => crate::i18n::t("tooltip.paused"),
         Phase::Saving => crate::i18n::t("tooltip.saving"),
     };
+    let clock = match phase {
+        Phase::Recording | Phase::Paused | Phase::Saving => format!(" · {}", format_clock(elapsed)),
+        Phase::Idle => String::new(),
+    };
     format!(
-        "{} v{} — {state}",
+        "{} v{} — {state}{clock}",
         crate::i18n::t("app.name"),
         crate::update::display_version(env!("CARGO_PKG_VERSION"))
     )

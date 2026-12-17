@@ -56,11 +56,13 @@ impl Live {
     }
 
     pub fn elapsed_now(&self) -> Duration {
-        self.elapsed
-            + self
-                .stretch
-                .map(|start| start.elapsed())
-                .unwrap_or_default()
+        self.elapsed.saturating_add(
+            self.stretch
+                .map(|start| {
+                    recorder_core::recorded_slice(start, Instant::now(), recorder_core::RECORDED_GAP)
+                })
+                .unwrap_or_default(),
+        )
     }
 
     pub fn estimated_bytes(&self) -> u64 {
@@ -145,18 +147,27 @@ pub fn begin_generation() -> u64 {
 pub fn set_phase(phase: Phase) {
     let mut live = lock();
     live.phase = phase;
-    if phase == Phase::Idle {
-        live.elapsed = Duration::ZERO;
-        live.stretch = None;
-        live.bytes_per_frame = 0;
-        live.borders.clear();
-        live.border_enabled = false;
-        live.lock_hold = false;
-        live.pace_warning = false;
-    }
+    // Phase changes must not clear the session clock. A pause, a new segment,
+    // or a tray refresh used to be able to publish Idle and zero the timer
+    // while the recording was still running. Only `end_session` does that,
+    // and only after the user has stopped.
     if phase != Phase::Recording {
         live.borders.clear();
     }
+}
+
+/// The recording is over. This is the only place the displayed time goes
+/// back to zero.
+pub fn end_session() {
+    let mut live = lock();
+    live.phase = Phase::Idle;
+    live.elapsed = Duration::ZERO;
+    live.stretch = None;
+    live.bytes_per_frame = 0;
+    live.borders.clear();
+    live.border_enabled = false;
+    live.lock_hold = false;
+    live.pace_warning = false;
 }
 
 pub struct LiveSnapshot {

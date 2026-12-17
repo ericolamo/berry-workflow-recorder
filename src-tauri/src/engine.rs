@@ -20,7 +20,7 @@ use recorder_core::{
     woke_from_long_gap,
     included_inputs, join_batches, join_plan, layout_monitors, list_segment_names,
     mp4_duration_secs, mp4_looks_finalized, normalize_segment_args, pad_filter_graph,
-    parse_media_duration, parse_segment_index, quit_should_join, read_manifest,
+    parse_media_duration, parse_segment_index, quit_should_join, read_manifest, RecordedClock,
     read_published_marker, recording_file, reencode_scale_args, refresh_needed, remove_session_dir,
     render_frame, resolve_ffmpeg, scaled_output, segment_fault, segment_fault_timed, segment_name,
     should_auto_join, unique_session_name, utc_session_id, wall_from_offset, write_manifest,
@@ -70,8 +70,8 @@ struct Active {
     next_frame: Instant,
     frame_interval: Duration,
     encode: EncodeSettings,
-    elapsed: Duration,
-    stretch: Option<Instant>,
+    clock: RecordedClock,
+    shown_secs: u64,
     bytes_per_frame: u64,
     save_dir: PathBuf,
     filename_pattern: String,
@@ -197,10 +197,11 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
                     log("paused: user");
                     session.user_paused = true;
                     session.paused = true;
-                    session.fold_elapsed();
                     if let Err(message) = session.close_segment() {
                         log(&format!("pause close: {message}"));
                     }
+                    session.clock.pause(Instant::now());
+                    session.note_shown();
                     session.sync_live(Phase::Paused);
                     post(app, Note::Phase(Phase::Paused));
                 }
@@ -252,7 +253,8 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
                         match session.open_and_write(&ffmpeg) {
                             Ok(()) => {
                                 log("resumed: user");
-                                session.stretch = Some(Instant::now());
+                                session.clock.resume(Instant::now());
+                                session.note_shown();
                                 session.next_frame = Instant::now() + session.frame_interval;
                                 session.last_frame_at = Instant::now();
                                 session.sync_live(Phase::Recording);
@@ -282,7 +284,8 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
                         }
                     } else {
                         log("resumed: user");
-                        session.stretch = Some(Instant::now());
+                        session.clock.resume(Instant::now());
+                        session.note_shown();
                         session.last_frame_at = Instant::now();
                         session.sync_live(Phase::Recording);
                         post(app, Note::Phase(Phase::Recording));
@@ -296,7 +299,8 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
             Some(Command::Stop) => {
                 if let Some(mut session) = active.take() {
                     log("stop: user");
-                    session.fold_elapsed();
+                    session.clock.pause(Instant::now());
+                    session.note_shown();
                     session.sync_live(Phase::Saving);
                     post(app, Note::Phase(Phase::Saving));
                     if let Err(message) = session.close_segment() {
@@ -338,7 +342,8 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
             Some(Command::Quit) => {
                 log("quit: user");
                 if let Some(mut session) = active.take() {
-                    session.fold_elapsed();
+                    session.clock.pause(Instant::now());
+                    session.note_shown();
                     session.sync_live(Phase::Saving);
                     post(app, Note::Phase(Phase::Saving));
                     if let Err(message) = session.close_segment() {
@@ -358,6 +363,11 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
             }
             None => {
                 let failure = if let Some(session) = active.as_mut() {
+                    if session.touch_clock() {
+                        let phase = session.current_phase();
+                        session.sync_live(phase);
+                        post(app, Note::Clock);
+                    }
                     if session.last_perm.elapsed() >= Duration::from_secs(30) {
                         session.last_perm = Instant::now();
                         if !crate::permission::screen_recording_allowed() {
@@ -1482,8 +1492,8 @@ impl Active {
             next_frame: Instant::now(),
             frame_interval,
             encode: EncodeSettings::with_framerate(settings.fps.framerate_token()),
-            elapsed: Duration::ZERO,
-            stretch: None,
+            clock: RecordedClock::new(),
+            shown_secs: u64::MAX,
             bytes_per_frame,
             save_dir: commands::resolved_folder(&settings),
             filename_pattern: settings.filename_pattern,
@@ -1521,23 +1531,33 @@ impl Active {
             session.paused = true;
         } else {
             session.open_and_write(ffmpeg)?;
-            session.stretch = Some(Instant::now());
+            session.clock.resume(Instant::now());
             session.next_frame = Instant::now() + session.frame_interval;
         }
         Ok(session)
     }
 
-    fn fold_elapsed(&mut self) {
-        if let Some(start) = self.stretch.take() {
-            self.elapsed += start.elapsed();
+    fn note_shown(&mut self) {
+        self.shown_secs = self.clock.read(Instant::now()).as_secs();
+    }
+
+    /// Sample the recorded clock. A sleep-sized jump is ignored, and the bank
+    /// already stored is kept, so the window cannot fall back to zero.
+    fn touch_clock(&mut self) -> bool {
+        self.clock.bank(Instant::now());
+        let shown = self.clock.read(Instant::now()).as_secs();
+        if shown == self.shown_secs {
+            return false;
         }
+        self.shown_secs = shown;
+        true
     }
 
     fn sync_live(&self, phase: Phase) {
         live::set_session(
             phase,
-            self.elapsed,
-            self.stretch,
+            self.clock.banked(),
+            self.clock.running_since(),
             self.bytes_per_frame,
             self.frame_interval,
             self.border,
@@ -1694,8 +1714,9 @@ impl Active {
     /// paused does not add another log line.
     fn pause_same_session(&mut self, reason: &str) {
         let fresh = !self.paused || self.segment.is_some();
-        self.fold_elapsed();
         let _ = self.close_segment();
+        self.clock.pause(Instant::now());
+        self.note_shown();
         self.paused = true;
         self.sync_live(Phase::Paused);
         if fresh {
@@ -1724,7 +1745,8 @@ impl Active {
                 self.rebound_for_black = false;
                 self.paused = false;
                 self.system_held = false;
-                self.stretch = Some(Instant::now());
+                self.clock.resume(Instant::now());
+                self.note_shown();
                 self.next_frame = Instant::now() + self.frame_interval;
                 self.last_frame_at = Instant::now();
                 self.sync_live(Phase::Recording);
@@ -1860,8 +1882,7 @@ impl Active {
                 self.rebound_for_black = false;
             }
             self.frames_sent = self.frames_sent.saturating_add(1);
-            let elapsed = self.elapsed.as_secs_f64()
-                + self.stretch.map(|start| start.elapsed().as_secs_f64()).unwrap_or(0.0);
+            let elapsed = self.clock.read(Instant::now()).as_secs_f64();
             let behind = elapsed >= 60.0
                 && pace_is_behind(
                     self.frames_sent,
@@ -1970,6 +1991,7 @@ impl Active {
                         return Err(crate::i18n::t("encoder.flush"));
                     }
                     previous = size;
+                    self.clock.bank(Instant::now());
                     thread::sleep(Duration::from_millis(200));
                 }
                 Err(err) => {
@@ -1998,6 +2020,7 @@ impl Active {
 
 enum Note {
     Live,
+    Clock,
     Phase(Phase),
     Info {
         title: String,
@@ -2187,6 +2210,7 @@ fn post(app: &AppHandle, note: Note) {
         }
         match note {
         Note::Live => crate::border::sync(&handle),
+        Note::Clock => ui::refresh_clock(&handle),
         Note::Phase(phase) => ui::apply_phase(&handle, phase),
         Note::Info { title, body } => ui::dialog(&title, &body),
         Note::Finished {
@@ -2199,6 +2223,8 @@ fn post(app: &AppHandle, note: Note) {
                 crate::store::set_latest(path);
             }
             ui::apply_phase(&handle, Phase::Idle);
+            crate::live::end_session();
+            ui::refresh_clock(&handle);
             crate::live::set_notice(Some(crate::live::Notice {
                 title,
                 body,
