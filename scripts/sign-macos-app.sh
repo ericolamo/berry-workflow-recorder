@@ -9,12 +9,27 @@ set -euo pipefail
 
 target="${1:?usage: sign-macos-app.sh <target-triple>}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
-bundle_dir="$root/target/$target/release/bundle/macos"
-app="$(find "$bundle_dir" -maxdepth 1 -name '*.app' -print -quit)"
-if [[ -z "$app" || ! -d "$app" ]]; then
-  echo "no .app in $bundle_dir" >&2
+# Tauri deletes the .app after it writes the disk image. Take the app back
+# out of that image, sign it, and build the image again.
+dmg_dir="$root/target/$target/release/bundle/dmg"
+dmg="$(find "$dmg_dir" -maxdepth 1 -name '*.dmg' -print -quit)"
+if [[ -z "$dmg" || ! -f "$dmg" ]]; then
+  echo "no disk image in $dmg_dir" >&2
   exit 1
 fi
+work="$(mktemp -d)"
+mount="$work/mount"
+mkdir -p "$mount"
+hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$dmg" >/dev/null
+src="$(find "$mount" -maxdepth 1 -name '*.app' -print -quit)"
+if [[ -z "$src" || ! -d "$src" ]]; then
+  echo "disk image has no .app" >&2
+  hdiutil detach "$mount" >/dev/null || true
+  exit 1
+fi
+app="$work/$(basename "$src")"
+ditto "$src" "$app"
+hdiutil detach "$mount" >/dev/null
 
 ffmpeg="$app/Contents/MacOS/ffmpeg"
 main="$app/Contents/MacOS/ai-workflow-recorder"
@@ -53,14 +68,7 @@ if ! codesign -dv --verbose=4 "$app" 2>&1 | grep -q 'Signature=adhoc'; then
   exit 1
 fi
 
-dmg_dir="$root/target/$target/release/bundle/dmg"
-mkdir -p "$dmg_dir"
-existing="$(find "$dmg_dir" -maxdepth 1 -name '*.dmg' -print -quit || true)"
-if [[ -n "$existing" ]]; then
-  out="$existing"
-else
-  out="$dmg_dir/Berry Workflow Recorder.dmg"
-fi
+out="$dmg"
 rm -f "$out"
 
 stage="$(mktemp -d)"
@@ -76,6 +84,7 @@ mounted="$(find "$check" -maxdepth 1 -name '*.app' -print -quit)"
 codesign --verify --deep --strict "$mounted"
 hdiutil detach "$check" >/dev/null
 rm -rf "$check"
+rm -rf "$work"
 
 echo "signed and verified $app"
 echo "rebuilt $out"
