@@ -120,13 +120,14 @@ pub fn run() {
                 autostart::set_enabled(true);
             }
             if let Ok(exe) = std::env::current_exe() {
-                if recorder_core::is_app_translocated(&exe) {
+                if recorder_core::mac_app_needs_applications(&exe) {
                     ui::dialog(
                         &i18n::t("dialog.translocated.title"),
                         &i18n::t("dialog.translocated.body"),
                     );
                 }
             }
+            note_permission_after_update();
             maybe_leave_cloud_desktop();
             let _ = commands::refresh_monitors();
             Ok(())
@@ -161,6 +162,25 @@ pub fn run() {
     // Keep the lock fd open for the whole process. `file` is dropped here only
     // after the event loop returns, which is process shutdown.
     drop(_instance);
+}
+
+/// An ad-hoc signature changes on every build, so Screen Recording may be off
+/// after an update even though the old switch still looks on.
+fn note_permission_after_update() {
+    #[cfg(target_os = "macos")]
+    {
+        let path = paths::data_dir().join("seen-version.txt");
+        let current = env!("CARGO_PKG_VERSION");
+        let previous = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::create_dir_all(paths::data_dir());
+        let _ = std::fs::write(&path, current);
+        if !previous.trim().is_empty()
+            && previous.trim() != current
+            && !permission::screen_recording_allowed()
+        {
+            ui::permission_dialog(true);
+        }
+    }
 }
 
 fn maybe_leave_cloud_desktop() {

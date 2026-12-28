@@ -147,6 +147,8 @@ jobs:
         working-directory: src-tauri
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
+      - name: Ad-hoc sign the app and rebuild the disk image
+        run: bash scripts/sign-macos-app.sh "${{ matrix.target }}"
       - uses: actions/upload-artifact@v4
         with:
           name: Berry-Workflow-Recorder-macos-${{ matrix.target }}

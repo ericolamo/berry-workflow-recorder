@@ -113,10 +113,7 @@ fn handle_menu(app: &AppHandle, id: &str) {
     match id {
         "start" => {
             if permission::ensure_screen_recording().is_err() {
-                dialog(
-                    &crate::i18n::t("dialog.permission.title"),
-                    &crate::i18n::t("dialog.permission.body"),
-                );
+                permission_dialog(false);
                 return;
             }
             send_command(app, Command::Start);
@@ -277,6 +274,28 @@ pub fn dialog(title: &str, body: &str) {
         .set_description(body)
         .set_buttons(MessageButtons::Ok)
         .show();
+}
+
+/// Explain a missing Screen Recording grant and offer the settings pane.
+/// Nothing is recorded until the user turns the switch on and reopens the app.
+pub fn permission_dialog(stale: bool) {
+    let body = if stale {
+        crate::permission::permission_body_after_update()
+    } else {
+        crate::i18n::t("dialog.permission.body")
+    };
+    let open = crate::i18n::t("dialog.permission.open");
+    let later = crate::i18n::t("dialog.permission.later");
+    let answer = MessageDialog::new()
+        .set_title(crate::i18n::t("dialog.permission.title"))
+        .set_description(body)
+        .set_buttons(MessageButtons::OkCancelCustom(open.clone(), later))
+        .show();
+    let chose_open = matches!(answer, MessageDialogResult::Ok)
+        || matches!(answer, MessageDialogResult::Custom(ref label) if label == &open);
+    if chose_open {
+        crate::permission::open_screen_recording_settings();
+    }
 }
 
 pub fn delete_latest(app: &AppHandle) {

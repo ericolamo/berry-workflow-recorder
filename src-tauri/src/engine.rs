@@ -374,13 +374,7 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
                             session.capture_held = false;
                             session.resume_not_before = None;
                             session.pause_same_session("screen recording permission");
-                            post(
-                                app,
-                                Note::Info {
-                                    title: crate::i18n::t("dialog.permission.title"),
-                                    body: crate::i18n::t("dialog.permission.body"),
-                                },
-                            );
+                            post(app, Note::Permission);
                             post(app, Note::Phase(Phase::Paused));
                         }
                     }
@@ -2022,6 +2016,7 @@ enum Note {
     Live,
     Clock,
     Phase(Phase),
+    Permission,
     Info {
         title: String,
         body: String,
@@ -2212,6 +2207,7 @@ fn post(app: &AppHandle, note: Note) {
         Note::Live => crate::border::sync(&handle),
         Note::Clock => ui::refresh_clock(&handle),
         Note::Phase(phase) => ui::apply_phase(&handle, phase),
+        Note::Permission => ui::permission_dialog(false),
         Note::Info { title, body } => ui::dialog(&title, &body),
         Note::Finished {
             path,

@@ -169,7 +169,7 @@ pub fn start_recording(app: AppHandle) -> Result<(), String> {
     })
     .map_err(|err| err.to_string())?;
     if let Err(message) = rx.recv().map_err(|err| err.to_string())? {
-        ui::dialog(&crate::i18n::t("dialog.permission.title"), &message);
+        ui::permission_dialog(false);
         return Err(message);
     }
     ui::send_command(&app, Command::Start);
@@ -420,7 +420,13 @@ pub fn open_update() -> Result<(), String> {
     let Some(offer) = crate::update::offer() else {
         return Ok(());
     };
-    crate::update::open_in_browser(&offer.url)
+    crate::update::open_in_browser(&offer.url)?;
+    #[cfg(target_os = "macos")]
+    ui::dialog(
+        &crate::i18n::t("dialog.update.mac.title"),
+        &crate::i18n::t("dialog.update.mac.body"),
+    );
+    Ok(())
 }
 
 fn diagram(monitors: &[MonitorInput], excluded: &[String]) -> (Vec<MonitorSnap>, u32, u32) {

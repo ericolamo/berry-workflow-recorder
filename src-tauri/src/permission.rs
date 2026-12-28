@@ -38,6 +38,23 @@ pub fn ensure_screen_recording() -> Result<(), String> {
     }
 }
 
+/// Open the Screen Recording list in System Settings. The prompt itself only
+/// appears the first time; after that the user has to turn the switch on.
+pub fn open_screen_recording_settings() {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = recorder_core::command("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+            .status();
+    }
+}
+
+/// After an update the ad-hoc signature changes, so macOS may keep a stale
+/// Screen Recording entry and refuse capture until the user removes it.
+pub fn permission_body_after_update() -> String {
+    crate::i18n::t("dialog.permission.stale")
+}
+
 #[cfg(target_os = "macos")]
 fn preflight() -> bool {
     unsafe { CGPreflightScreenCaptureAccess() }
