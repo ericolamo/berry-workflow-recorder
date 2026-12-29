@@ -40,6 +40,10 @@ pub fn encode_segment_args(
     output: &Path,
     settings: &EncodeSettings,
 ) -> Vec<String> {
+    // The pipe carries the raw frame. libx264 needs even output, so an odd
+    // capture is scaled up by one pixel rather than rejected.
+    let output_width = even_side(output_width);
+    let output_height = even_side(output_height);
     let mut args = vec![
         "-hide_banner".into(),
         "-loglevel".into(),

@@ -38,6 +38,11 @@ if [[ ! -f "$ffmpeg" || ! -f "$main" ]]; then
   exit 1
 fi
 
+# Localized permission prompts must be inside the bundle before the seal.
+mkdir -p "$app/Contents/Resources/en.lproj" "$app/Contents/Resources/zh-Hant.lproj"
+cp "$root/src-tauri/macos/en.lproj/InfoPlist.strings" "$app/Contents/Resources/en.lproj/InfoPlist.strings"
+cp "$root/src-tauri/macos/zh-Hant.lproj/InfoPlist.strings" "$app/Contents/Resources/zh-Hant.lproj/InfoPlist.strings"
+
 # Sign nested code first. --deep is only used later to verify, not to sign.
 codesign --force --sign - --identifier com.berryai.workflow-recorder.ffmpeg "$ffmpeg"
 codesign --force --sign - --identifier com.berryai.workflow-recorder "$app"

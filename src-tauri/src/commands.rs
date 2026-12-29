@@ -169,7 +169,11 @@ pub fn start_recording(app: AppHandle) -> Result<(), String> {
     })
     .map_err(|err| err.to_string())?;
     if let Err(message) = rx.recv().map_err(|err| err.to_string())? {
-        ui::permission_dialog(false);
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let _ = handle;
+            ui::permission_dialog(false);
+        });
         return Err(message);
     }
     ui::send_command(&app, Command::Start);
@@ -278,6 +282,11 @@ fn warn_unwritable(folder: &Path, message: &str) {
             ],
         )
     } else {
+        #[cfg(target_os = "macos")]
+        {
+            format!("{message}\n\n{}", crate::i18n::t("dialog.folder.mac"))
+        }
+        #[cfg(not(target_os = "macos"))]
         message.to_string()
     };
     live::set_notice(Some(live::Notice {
@@ -303,6 +312,17 @@ pub fn save_settings(app: AppHandle, patch: recorder_core::SettingsPatch) -> Res
     });
     if let Some(enabled) = login {
         autostart::set_enabled(enabled);
+        #[cfg(target_os = "macos")]
+        if enabled && autostart::login_status() == 2 {
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                ui::dialog(
+                    &crate::i18n::t("toggle.login"),
+                    &crate::i18n::t("toggle.login.approval"),
+                );
+                let _ = handle;
+            });
+        }
     }
     if let Some(enabled) = border {
         ui::send_command(&app, Command::Border(enabled));
@@ -416,16 +436,22 @@ pub fn set_language(app: AppHandle, language: String) -> Result<String, String> 
 }
 
 #[tauri::command]
-pub fn open_update() -> Result<(), String> {
+pub fn open_update(app: AppHandle) -> Result<(), String> {
     let Some(offer) = crate::update::offer() else {
         return Ok(());
     };
     crate::update::open_in_browser(&offer.url)?;
     #[cfg(target_os = "macos")]
-    ui::dialog(
-        &crate::i18n::t("dialog.update.mac.title"),
-        &crate::i18n::t("dialog.update.mac.body"),
-    );
+    {
+        let _ = app.run_on_main_thread(move || {
+            ui::dialog(
+                &crate::i18n::t("dialog.update.mac.title"),
+                &crate::i18n::t("dialog.update.mac.body"),
+            );
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = app;
     Ok(())
 }
 
@@ -478,6 +504,13 @@ pub fn resolved_folder(settings: &Settings) -> PathBuf {
             return folder.clone();
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        let folder = paths::mac_movies_dir();
+        let _ = std::fs::create_dir_all(&folder);
+        return folder;
+    }
+    #[cfg(not(target_os = "macos"))]
     paths::desktop_dir()
 }
 

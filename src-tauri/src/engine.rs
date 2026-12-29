@@ -368,7 +368,7 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
                         session.sync_live(phase);
                         post(app, Note::Clock);
                     }
-                    if session.last_perm.elapsed() >= Duration::from_secs(30) {
+                    if session.last_perm.elapsed() >= Duration::from_secs(5) {
                         session.last_perm = Instant::now();
                         if !crate::permission::screen_recording_allowed() {
                             session.capture_held = false;
@@ -1297,7 +1297,7 @@ fn publish(
         .unwrap_or_else(|| Local::now().naive_local());
     let folders = fallback_folders(
         save_dir.to_path_buf(),
-        paths::videos_dir(),
+        mac_fallback_videos(),
         paths::documents_dir(),
     );
     for folder in &folders {
@@ -1548,6 +1548,8 @@ impl Active {
     }
 
     fn sync_live(&self, phase: Phase) {
+        #[cfg(target_os = "macos")]
+        crate::nap::set_recording(matches!(phase, Phase::Recording));
         live::set_session(
             phase,
             self.clock.banked(),
@@ -2054,6 +2056,17 @@ fn native_layout(layout: &Layout) -> Layout {
     native.output_width = native.canvas_width.max(2);
     native.output_height = native.canvas_height.max(2);
     native
+}
+
+fn mac_fallback_videos() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let folder = paths::mac_movies_dir();
+        let _ = fs::create_dir_all(&folder);
+        return Some(folder);
+    }
+    #[cfg(not(target_os = "macos"))]
+    paths::videos_dir()
 }
 
 fn disk_is_low(dir: &Path, bytes_per_frame: u64) -> bool {

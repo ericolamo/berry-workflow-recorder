@@ -9,6 +9,7 @@ default-run = "ai-workflow-recorder"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+cc = "1"
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }

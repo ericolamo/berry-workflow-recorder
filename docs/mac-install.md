@@ -1,6 +1,6 @@
 # Install Berry Workflow Recorder on a Mac
 
-Use the Apple Silicon disk image on an M-series Mac, and the Intel disk image on an Intel Mac. The app is not signed with an Apple Developer ID. That is expected. macOS should say it cannot verify the developer. It should not say the app is damaged.
+Use the Apple Silicon disk image on an M-series Mac, and the Intel disk image on an Intel Mac. The Mac needs macOS 12.3 or later. The app is not signed with an Apple Developer ID. That is expected. macOS should say it cannot verify the developer. It should not say the app is damaged. New installs save recordings to Movies → Berry Workflow Recorder unless you pick another folder.
 
 ## English
 
@@ -17,6 +17,8 @@ Use the Apple Silicon disk image on an M-series Mac, and the Intel disk image on
 7. After an update, if recording stays blocked, remove Berry Workflow Recorder from that Screen Recording list with the minus button, turn it on again, quit, and reopen.
 
 ## 繁體中文
+
+Apple Silicon 請用 Apple Silicon 的磁碟映像檔，Intel Mac 請用 Intel 的磁碟映像檔。Mac 需要 macOS 12.3 或更新版本。新安裝的錄影預設存在「影片」→ Berry Workflow Recorder，除非你另選資料夾。
 
 1. 打開 `.dmg`。
 2. 把 **Berry Workflow Recorder** 拖進 **應用程式**。不要從磁碟映像檔或「下載項目」直接執行。

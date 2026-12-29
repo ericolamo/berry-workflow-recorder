@@ -1,0 +1,4 @@
+"NSScreenCaptureUsageDescription" = "Berry Workflow Recorder records your screens while the menu bar icon is red and saves the video on this Mac.";
+"NSDesktopFolderUsageDescription" = "Berry Workflow Recorder saves recordings to the folder you choose, which may be the Desktop.";
+"NSDocumentsFolderUsageDescription" = "Berry Workflow Recorder saves a recording to Documents if the folder you chose cannot be used.";
+"NSDownloadsFolderUsageDescription" = "Berry Workflow Recorder may read a recording you asked it to open from Downloads.";

@@ -1,0 +1,4 @@
+"NSScreenCaptureUsageDescription" = "Berry Workflow Recorder 會在選單列圖示為紅色時錄製螢幕，並把影片存在這台 Mac 上。";
+"NSDesktopFolderUsageDescription" = "Berry Workflow Recorder 會把錄影存到你選擇的資料夾，這個資料夾可能是桌面。";
+"NSDocumentsFolderUsageDescription" = "如果你選擇的資料夾無法使用，Berry Workflow Recorder 會把錄影存到「文件」。";
+"NSDownloadsFolderUsageDescription" = "Berry Workflow Recorder 可能會讀取你要求開啟、位於「下載項目」的錄影。";

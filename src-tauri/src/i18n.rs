@@ -57,10 +57,31 @@ fn map_for(language: &str) -> BTreeMap<String, String> {
     let Some(object) = value.as_object() else {
         return BTreeMap::new();
     };
-    object
+    let mut map: BTreeMap<String, String> = object
         .iter()
         .filter_map(|(key, item)| item.as_str().map(|text| (key.clone(), text.to_string())))
-        .collect()
+        .collect();
+    #[cfg(target_os = "macos")]
+    {
+        let zh = language == "zh-TW";
+        map.insert(
+            "dialog.already".into(),
+            if zh {
+                "Berry Workflow Recorder 已在執行。請使用選單列的圖示。".into()
+            } else {
+                "Berry Workflow Recorder is already running. Use the icon in the menu bar.".into()
+            },
+        );
+        map.insert(
+            "dialog.tray.body".into(),
+            if zh {
+                "Berry Workflow Recorder 仍在選單列執行。點 Berry 圖示可開啟視窗。在圖示上按右鍵，選擇「結束」才會離開。".into()
+            } else {
+                "Berry Workflow Recorder is still running in the menu bar. Click the Berry icon to open the window. Right-click that icon and choose Quit to exit.".into()
+            },
+        );
+    }
+    map
 }
 
 fn lookup(language: &str, key: &str) -> Option<String> {

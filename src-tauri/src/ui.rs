@@ -79,7 +79,7 @@ pub fn install(app: &AppHandle, commands: mpsc::Sender<Command>) -> tauri::Resul
         .menu(&menu)
         .tooltip(tooltip(Phase::Idle, Duration::ZERO))
         .show_menu_on_left_click(false)
-        // Leave the icon untemplated so red and yellow stay visible in the menu bar.
+        .icon_as_template(true)
         .on_menu_event(|app, event| handle_menu(app, event.id().as_ref()))
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
@@ -193,6 +193,7 @@ pub fn apply_phase(app: &AppHandle, phase: Phase) {
         if let Ok(icon) = Image::from_bytes(bytes) {
             let _ = tray.set_icon(Some(icon));
         }
+        let _ = tray.set_icon_as_template(matches!(phase, Phase::Idle));
         let _ = tray.set_tooltip(Some(tooltip(phase, crate::live::read().elapsed)));
     }
 }

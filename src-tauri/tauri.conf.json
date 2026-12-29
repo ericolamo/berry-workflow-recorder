@@ -31,7 +31,7 @@
     ],
     "externalBin": ["binaries/ffmpeg"],
     "macOS": {
-      "minimumSystemVersion": "11.0",
+      "minimumSystemVersion": "12.3",
       "hardenedRuntime": false,
       "entitlements": "entitlements.plist"
     },

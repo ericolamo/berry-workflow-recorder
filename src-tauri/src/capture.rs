@@ -49,21 +49,17 @@ impl Desktop {
                 xcap::Monitor::all().map_err(|err| format!("Could not list displays: {err}"))?;
             let mut slots = Vec::new();
             for monitor in found {
-                let image = match monitor.capture_image() {
-                    Ok(image) if image.width() > 0 && image.height() > 0 => image,
-                    Ok(_) => {
-                        crate::logutil::log("a display returned an empty image");
-                        continue;
-                    }
+                let captured = grab_one(&monitor);
+                let (width, height) = match captured {
+                    Ok((width, height, _)) => (width, height),
                     Err(err) => {
                         crate::logutil::log(&format!("a display could not be captured ({err})"));
                         continue;
                     }
                 };
-                let Some(desc) = describe(&monitor, Some((image.width(), image.height()))) else {
+                let Some(desc) = describe(&monitor, Some((width, height))) else {
                     continue;
                 };
-                let _ = image;
                 slots.push((desc, monitor));
             }
             let descs: Vec<DisplayDesc> = slots.iter().map(|(desc, _)| desc.clone()).collect();
@@ -103,23 +99,21 @@ impl Desktop {
                 if !self.inputs.iter().any(|input| input.id == id) {
                     continue;
                 }
-                match monitor.capture_image() {
-                    Ok(image) => {
-                        let width = image.width();
-                        let height = image.height();
-                        let rgba = image.into_raw();
-                        if rgba.len() == width as usize * height as usize * 4 {
-                            frames.push(OwnedFrame {
-                                id,
-                                width,
-                                height,
-                                rgba,
-                            });
-                        } else {
-                            crate::logutil::log(&format!(
-                                "display {id} returned a short frame; that region stays black"
-                            ));
-                        }
+                match grab_one(monitor) {
+                    Ok((width, height, rgba))
+                        if rgba.len() == width as usize * height as usize * 4 =>
+                    {
+                        frames.push(OwnedFrame {
+                            id,
+                            width,
+                            height,
+                            rgba,
+                        });
+                    }
+                    Ok(_) => {
+                        crate::logutil::log(&format!(
+                            "display {id} returned a short frame; that region stays black"
+                        ));
                     }
                     Err(err) => {
                         crate::logutil::log(&format!(
@@ -134,6 +128,25 @@ impl Desktop {
         {
             Vec::new()
         }
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn grab_one(monitor: &xcap::Monitor) -> Result<(u32, u32, Vec<u8>), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let id = monitor.id().map_err(|err| err.to_string())?;
+        return crate::mac_capture::capture(id);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let image = monitor
+            .capture_image()
+            .map_err(|err| err.to_string())?;
+        if image.width() == 0 || image.height() == 0 {
+            return Err("empty image".into());
+        }
+        Ok((image.width(), image.height(), image.into_raw()))
     }
 }
 

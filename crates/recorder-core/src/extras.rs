@@ -56,15 +56,11 @@ pub fn is_app_translocated(path: &Path) -> bool {
     path.to_string_lossy().contains("AppTranslocation")
 }
 
-/// True when a Mac app is running from a disk image, Downloads, or the
-/// temporary copy macOS makes for a quarantined app. Those copies should be
-/// moved to Applications before recording, or permissions and updates break.
+/// True when a Mac app is not running from /Applications or ~/Applications.
+/// Disk images, Downloads, the Desktop, and App Translocation all count.
 pub fn mac_app_needs_applications(path: &Path) -> bool {
     let text = path.to_string_lossy();
-    if text.contains("/Applications/") {
-        return false;
-    }
-    is_app_translocated(path) || text.contains("/Volumes/") || text.contains("/Downloads/")
+    !(text.contains("/Applications/") || text.starts_with("/Applications/"))
 }
 
 /// Kill a recorded pid only when it is still this app's sidecar and the
@@ -518,6 +514,12 @@ mod tests {
         )));
         assert!(!mac_app_needs_applications(Path::new(
             "/Applications/Berry Workflow Recorder.app"
+        )));
+        assert!(!mac_app_needs_applications(Path::new(
+            "/Users/ada/Applications/Berry Workflow Recorder.app"
+        )));
+        assert!(mac_app_needs_applications(Path::new(
+            "/Users/ada/Desktop/Berry Workflow Recorder.app"
         )));
         assert!(may_terminate_recorded(true, 1_000, 1_500));
         assert!(!may_terminate_recorded(true, 1_000, 20_000));

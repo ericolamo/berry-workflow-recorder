@@ -43,9 +43,18 @@ pub fn ensure_screen_recording() -> Result<(), String> {
 pub fn open_screen_recording_settings() {
     #[cfg(target_os = "macos")]
     {
-        let _ = recorder_core::command("open")
-            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
-            .status();
+        let modern = crate::mac_capture::macos_major() >= 13;
+        let url = if modern {
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture"
+        } else {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        };
+        let opened = recorder_core::command("open").arg(url).status();
+        if modern && opened.map(|status| !status.success()).unwrap_or(true) {
+            let _ = recorder_core::command("open")
+                .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+                .status();
+        }
     }
 }
 

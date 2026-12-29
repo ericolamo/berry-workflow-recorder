@@ -13,7 +13,10 @@ mod displays;
 mod engine;
 mod i18n;
 mod live;
+mod nap;
 mod logutil;
+#[cfg(target_os = "macos")]
+mod mac_capture;
 mod model;
 mod paths;
 mod permission;
@@ -128,6 +131,8 @@ pub fn run() {
                 }
             }
             note_permission_after_update();
+            #[cfg(target_os = "macos")]
+            mac_capture::watch_power_off(request_quit_from_power_off);
             maybe_leave_cloud_desktop();
             let _ = commands::refresh_monitors();
             Ok(())
@@ -162,6 +167,13 @@ pub fn run() {
     // Keep the lock fd open for the whole process. `file` is dropped here only
     // after the event loop returns, which is process shutdown.
     drop(_instance);
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn request_quit_from_power_off() {
+    let dir = paths::data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join("quit.request"), b"1");
 }
 
 /// An ad-hoc signature changes on every build, so Screen Recording may be off

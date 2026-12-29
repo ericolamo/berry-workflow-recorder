@@ -14,7 +14,23 @@ pub fn sessions_dir() -> PathBuf {
 }
 
 pub fn log_path() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = dirs::home_dir() {
+            return home
+                .join("Library/Logs/Berry Workflow Recorder")
+                .join("recorder.log");
+        }
+    }
     data_dir().join("recorder.log")
+}
+
+/// Default folder for a new Mac install. An existing save-folder setting is kept.
+pub fn mac_movies_dir() -> PathBuf {
+    dirs::home_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Movies")
+        .join("Berry Workflow Recorder")
 }
 
 pub fn state_path() -> PathBuf {

@@ -51,8 +51,24 @@ fn disable() {
         .status();
 }
 
+/// 1 enabled, 2 needs approval, 0 off, -1 unknown.
+pub fn login_status() -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        let status = crate::mac_capture::login_status();
+        if status >= 0 {
+            return status;
+        }
+    }
+    -1
+}
+
 #[cfg(target_os = "macos")]
 fn enable(exe: &Path) {
+    let status = crate::mac_capture::login_set(true);
+    if status >= 0 {
+        return;
+    }
     let Some(home) = dirs::home_dir() else {
         return;
     };
@@ -70,11 +86,26 @@ fn enable(exe: &Path) {
 "#,
         xml_escape(&exe.display().to_string())
     );
-    let _ = std::fs::write(path, body);
+    let _ = std::fs::write(&path, body);
+    let _ = recorder_core::command("launchctl")
+        .args(["bootstrap", &format!("gui/{}", uid()), &path.display().to_string()])
+        .status();
+}
+
+#[cfg(target_os = "macos")]
+fn uid() -> u32 {
+    unsafe { libc_getuid() }
+}
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    #[link_name = "getuid"]
+    fn libc_getuid() -> u32;
 }
 
 #[cfg(target_os = "macos")]
 fn disable() {
+    let _ = crate::mac_capture::login_set(false);
     let Some(home) = dirs::home_dir() else {
         return;
     };

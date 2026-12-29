@@ -129,7 +129,7 @@ jobs:
         run: ./scripts/build-bundled-ffmpeg.sh
         env:
           RUST_TARGET: ${{ matrix.target }}
-          MACOSX_DEPLOYMENT_TARGET: "11.0"
+          MACOSX_DEPLOYMENT_TARGET: "12.3"
       - name: Confirm the sidecar has no network protocols
         run: |
           bin="src-tauri/binaries/ffmpeg-${{ matrix.target }}"
@@ -146,7 +146,7 @@ jobs:
         run: cargo tauri build --target ${{ matrix.target }} --bundles dmg
         working-directory: src-tauri
         env:
-          MACOSX_DEPLOYMENT_TARGET: "11.0"
+          MACOSX_DEPLOYMENT_TARGET: "12.3"
       - name: Ad-hoc sign the app and rebuild the disk image
         run: bash scripts/sign-macos-app.sh "${{ matrix.target }}"
       - uses: actions/upload-artifact@v4

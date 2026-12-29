@@ -3,6 +3,12 @@
 <plist version="1.0">
 <dict>
   <key>NSScreenCaptureUsageDescription</key>
-  <string>Berry Workflow Recorder records your screens while the menu bar icon is red and saves the video on this Mac. Works fully offline. The only internet connection is a check for updates; recordings never leave your computer.</string>
+  <string>Berry Workflow Recorder records your screens while the menu bar icon is red and saves the video on this Mac.</string>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>Berry Workflow Recorder saves recordings to the folder you choose, which may be the Desktop.</string>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>Berry Workflow Recorder saves a recording to Documents if the folder you chose cannot be used.</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>Berry Workflow Recorder may read a recording you asked it to open from Downloads.</string>
 </dict>
 </plist>
