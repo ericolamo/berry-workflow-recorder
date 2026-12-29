@@ -118,6 +118,7 @@ pub fn run() {
                 })
                 .map_err(|err| -> Box<dyn std::error::Error> { Box::new(err) })?;
             ui::show_main(app.handle());
+            commands::migrate_mac_save_folder();
             let settings = settings_file::load();
             if settings.launch_at_login {
                 autostart::set_enabled(true);
@@ -160,6 +161,16 @@ pub fn run() {
                             let _ = tx.send(Command::Quit);
                         }
                     }
+                    let watchdog = app.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(20));
+                        let handle = watchdog.clone();
+                        let _ = watchdog.run_on_main_thread(move || {
+                            ui::allow_exit_and_quit(&handle);
+                            #[cfg(target_os = "macos")]
+                            mac_capture::reply_terminate();
+                        });
+                    });
                 }
             }
         });
@@ -209,6 +220,9 @@ fn maybe_leave_cloud_desktop() {
     if cloud.is_none() {
         return;
     }
+    #[cfg(target_os = "macos")]
+    let folder = paths::mac_movies_dir();
+    #[cfg(not(target_os = "macos"))]
     let folder = paths::data_dir().join("Recordings");
     let _ = std::fs::create_dir_all(&folder);
     settings.save_folder = Some(folder);

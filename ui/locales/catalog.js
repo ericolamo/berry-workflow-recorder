@@ -224,7 +224,7 @@ window.BERRY_CATALOG = {
     "dialog.permission.open": "打開螢幕錄製設定",
     "dialog.permission.later": "先不要",
     "dialog.update.mac.title": "安裝 Mac 更新",
-    "dialog.update.mac.body": "下載的是磁碟映像檔。打開它，把 Berry Workflow Recorder 拖進「應用程式」，並取代舊的那一份。第一次打開新的這一版時，請對應用程式按右鍵並選擇「打開」，或到系統設定 → 隱私權與安全性 → 強制打開。如果 macOS 說應用程式已損壞，請打開終端機並執行：\n\nxattr -cr \"/Applications/Berry Workflow Recorder.app\"\n\n若系統要求，請再次允許螢幕錄製，結束應用程式後再重新打開。",
+    "dialog.update.mac.body": "下載的是磁碟映像檔。打開它，把 Berry Workflow Recorder 拖進「應用程式」，並取代舊的那一份。第一次打開新的這一版時，請對應用程式按右鍵並選擇「打開」，或到系統設定 → 隱私權與安全性 → 仍要打開。如果 macOS 說應用程式已損壞，請打開終端機並執行：\n\nxattr -cr \"/Applications/Berry Workflow Recorder.app\"\n\n若系統要求，請再次允許螢幕錄製，結束應用程式後再重新打開。",
     "dialog.delete.title": "刪除錄製",
     "dialog.delete.keep": "錄製會被保留。若要刪除，請到檔案所在的資料夾自行移除。",
     "dialog.delete.none": "目前沒有可以刪除的錄製。",

@@ -22,7 +22,7 @@ Apple Silicon 請用 Apple Silicon 的磁碟映像檔，Intel Mac 請用 Intel �
 
 1. 打開 `.dmg`。
 2. 把 **Berry Workflow Recorder** 拖進 **應用程式**。不要從磁碟映像檔或「下載項目」直接執行。
-3. 打開 **應用程式**。對 Berry Workflow Recorder 按右鍵，選擇 **打開**，再按一次 **打開**。如果沒有這個選項，請到 **系統設定 → 隱私權與安全性**，按 **強制打開**。
+3. 打開 **應用程式**。對 Berry Workflow Recorder 按右鍵，選擇 **打開**，再按一次 **打開**。如果沒有這個選項，請到 **系統設定 → 隱私權與安全性**，按 **仍要打開**。
 4. 如果 macOS 仍說應用程式已損壞，請打開終端機並執行：
 
    `xattr -cr "/Applications/Berry Workflow Recorder.app"`

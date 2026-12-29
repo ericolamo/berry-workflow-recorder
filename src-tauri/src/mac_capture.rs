@@ -18,6 +18,8 @@ mod ffi {
         pub fn bwr_login_status() -> i32;
         pub fn bwr_login_set(enabled: i32) -> i32;
         pub fn bwr_watch_power_off(callback: extern "C" fn());
+        pub fn bwr_reply_terminate();
+        pub fn bwr_refresh_displays();
     }
 }
 
@@ -67,4 +69,14 @@ pub fn login_set(enabled: bool) -> i32 {
 #[cfg(target_os = "macos")]
 pub fn watch_power_off(callback: extern "C" fn()) {
     unsafe { ffi::bwr_watch_power_off(callback) }
+}
+
+#[cfg(target_os = "macos")]
+pub fn reply_terminate() {
+    unsafe { ffi::bwr_reply_terminate() }
+}
+
+#[cfg(target_os = "macos")]
+pub fn refresh_displays() {
+    unsafe { ffi::bwr_refresh_displays() }
 }

@@ -85,7 +85,7 @@
   "dialog.permission.open": "打開螢幕錄製設定",
   "dialog.permission.later": "先不要",
   "dialog.update.mac.title": "安裝 Mac 更新",
-  "dialog.update.mac.body": "接著會打開一個頁面。請從那個頁面下載 .dmg。\n\n1. 從選單列圖示結束 Berry Workflow Recorder。\n2. 打開 .dmg，把新的應用程式拖進「應用程式」，並取代舊的那一份。\n3. 打開它。如果 macOS 詢問，請使用「強制打開」。\n4. 如果無法錄影，請重新開啟螢幕錄製，然後結束應用程式並再次打開。\n\n如果正在錄影，會繼續錄到你結束應用程式為止。",
+  "dialog.update.mac.body": "接著會打開一個頁面。請從那個頁面下載 .dmg。\n\n1. 從選單列圖示結束 Berry Workflow Recorder。\n2. 打開 .dmg，把新的應用程式拖進「應用程式」，並取代舊的那一份。\n3. 打開它。如果 macOS 詢問，請使用「仍要打開」。\n4. 如果無法錄影，請重新開啟螢幕錄製，然後結束應用程式並再次打開。\n\n如果正在錄影，會繼續錄到你結束應用程式為止。",
   "dialog.delete.title": "刪除錄製",
   "dialog.delete.keep": "錄製會被保留。若要刪除，請到檔案所在的資料夾自行移除。",
   "dialog.delete.none": "目前沒有可以刪除的錄製。",

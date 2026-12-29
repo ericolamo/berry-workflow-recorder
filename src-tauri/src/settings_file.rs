@@ -9,6 +9,11 @@ fn gate() -> std::sync::MutexGuard<'static, ()> {
     SETTINGS.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
+#[cfg(target_os = "macos")]
+pub fn exists() -> bool {
+    paths::settings_path().is_file()
+}
+
 pub fn load() -> Settings {
     let _guard = gate();
     read_disk()

@@ -97,6 +97,11 @@ struct Active {
     frames_sent: u32,
     single_fail: u32,
     last_perm: Instant,
+    /// Screen Recording is missing. Resume and wake stay paused until a
+    /// preflight and a real test capture both succeed.
+    perm_held: bool,
+    perm_dialog_shown: bool,
+    perm_fail_streak: u32,
     /// Capture returned no frames. Invalid handles during standby look like this.
     empty_grabs: u32,
     /// Set when we paused ourselves (power, capture loss, or a clock jump) and
@@ -207,6 +212,20 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
                 }
             }
             Some(Command::Resume) => {
+                if let Some(session) = active.as_mut() {
+                    if session.perm_held && !session.permission_ready() {
+                        log("resume refused: screen recording permission");
+                        session.paused = true;
+                        session.sync_live(Phase::Paused);
+                        post(app, Note::Phase(Phase::Paused));
+                        continue;
+                    }
+                    if session.perm_held {
+                        session.perm_held = false;
+                        session.perm_dialog_shown = false;
+                        session.perm_fail_streak = 0;
+                    }
+                }
                 let decision = active.as_ref().map(|session| {
                     let disk_low = disk_is_low(&session.dir, session.bytes_per_frame);
                     explicit_resume(
@@ -370,11 +389,11 @@ fn run_inner(app: &AppHandle, rx: Receiver<Command>) {
                     }
                     if session.last_perm.elapsed() >= Duration::from_secs(5) {
                         session.last_perm = Instant::now();
-                        if !crate::permission::screen_recording_allowed() {
-                            session.capture_held = false;
-                            session.resume_not_before = None;
-                            session.pause_same_session("screen recording permission");
-                            post(app, Note::Permission);
+                        if session.note_permission() {
+                            if !session.perm_dialog_shown {
+                                session.perm_dialog_shown = true;
+                                post(app, Note::Permission);
+                            }
                             post(app, Note::Phase(Phase::Paused));
                         }
                     }
@@ -1513,6 +1532,9 @@ impl Active {
             frames_sent: 0,
             single_fail: 0,
             last_perm: Instant::now(),
+            perm_held: false,
+            perm_dialog_shown: false,
+            perm_fail_streak: 0,
             empty_grabs: 0,
             capture_held: false,
             resume_not_before: None,
@@ -1691,7 +1713,7 @@ impl Active {
         if held && hold_reason(previous) != hold_reason(next) {
             log(&format!("still paused: {}", hold_reason(next)));
         }
-        if !held && was_held && !self.user_paused && !self.disk_held {
+        if !held && was_held && !self.user_paused && !self.disk_held && !self.perm_held {
             log("power clear; resuming the same session when displays are back");
             self.capture_held = true;
             self.resume_not_before = Some(Instant::now() + Duration::from_secs(3));
@@ -1700,7 +1722,13 @@ impl Active {
         if !held && was_held {
             log(&format!(
                 "power clear; staying paused ({})",
-                if self.user_paused { "user" } else { "disk" }
+                if self.perm_held {
+                    "screen recording permission"
+                } else if self.user_paused {
+                    "user"
+                } else {
+                    "disk"
+                }
             ));
         }
         false
@@ -1720,9 +1748,49 @@ impl Active {
         }
     }
 
+    fn permission_ready(&mut self) -> bool {
+        if !crate::permission::screen_recording_allowed() {
+            return false;
+        }
+        test_capture_ok()
+    }
+
+    /// Returns true when this check newly paused the session for permission.
+    fn note_permission(&mut self) -> bool {
+        let preflight = crate::permission::screen_recording_allowed();
+        if self.perm_held {
+            if preflight && test_capture_ok() {
+                log("screen recording permission is back");
+                self.perm_held = false;
+                self.perm_dialog_shown = false;
+                self.perm_fail_streak = 0;
+                if !self.user_paused && !self.disk_held && !self.power.held() {
+                    self.capture_held = true;
+                    self.resume_not_before = Some(Instant::now());
+                }
+            }
+            return false;
+        }
+        if preflight {
+            self.perm_fail_streak = 0;
+            return false;
+        }
+        self.perm_fail_streak = self.perm_fail_streak.saturating_add(1);
+        let capture_bad = !test_capture_ok();
+        if self.perm_fail_streak < 2 && !capture_bad {
+            log("screen recording preflight failed once; waiting for a second check");
+            return false;
+        }
+        self.perm_held = true;
+        self.capture_held = false;
+        self.resume_not_before = None;
+        self.pause_same_session("screen recording permission");
+        true
+    }
+
     /// Open the next segment after a pause that was not requested by the user.
     fn try_resume(&mut self, ffmpeg: &Path) -> bool {
-        if self.user_paused || self.disk_held || self.power.held() || !self.paused {
+        if self.user_paused || self.disk_held || self.perm_held || self.power.held() || !self.paused {
             return false;
         }
         if !self.capture_held && self.resume_not_before.is_none() {
@@ -2205,6 +2273,22 @@ fn release_published_segments(dir: &Path, included: &[String]) {
     }
 }
 
+fn test_capture_ok() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(desktop) = crate::capture::Desktop::open() else {
+            return false;
+        };
+        let expected = desktop.inputs().len();
+        let frames = desktop.grab();
+        return !crate::capture::all_failed_or_black(&frames, expected);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
 fn post(app: &AppHandle, note: Note) {
     let generation = live::generation();
     let handle = app.clone();
@@ -2241,7 +2325,11 @@ fn post(app: &AppHandle, note: Note) {
                 can_retry,
             }));
         }
-        Note::Exit => ui::allow_exit_and_quit(&handle),
+        Note::Exit => {
+            ui::allow_exit_and_quit(&handle);
+            #[cfg(target_os = "macos")]
+            crate::mac_capture::reply_terminate();
+        }
         }
     });
 }

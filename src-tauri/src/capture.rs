@@ -45,19 +45,22 @@ impl Desktop {
     pub fn open() -> Result<Self, String> {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
+            #[cfg(target_os = "macos")]
+            crate::mac_capture::refresh_displays();
             let found =
                 xcap::Monitor::all().map_err(|err| format!("Could not list displays: {err}"))?;
             let mut slots = Vec::new();
             for monitor in found {
-                let captured = grab_one(&monitor);
-                let (width, height) = match captured {
-                    Ok((width, height, _)) => (width, height),
+                let pixels = match grab_one(&monitor) {
+                    Ok((width, height, _)) => Some((width, height)),
                     Err(err) => {
-                        crate::logutil::log(&format!("a display could not be captured ({err})"));
-                        continue;
+                        crate::logutil::log(&format!(
+                            "a display could not be captured ({err}); keeping its place as a black region"
+                        ));
+                        None
                     }
                 };
-                let Some(desc) = describe(&monitor, Some((width, height))) else {
+                let Some(desc) = describe(&monitor, pixels) else {
                     continue;
                 };
                 slots.push((desc, monitor));

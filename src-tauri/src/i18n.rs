@@ -80,6 +80,14 @@ fn map_for(language: &str) -> BTreeMap<String, String> {
                 "Berry Workflow Recorder is still running in the menu bar. Click the Berry icon to open the window. Right-click that icon and choose Quit to exit.".into()
             },
         );
+        map.insert(
+            "dialog.savedApp.body".into(),
+            if zh {
+                "無法寫入 {chosen}、影片或文件資料夾。\n錄製在這裡：\n{path}\n\n請自行開啟資料夾複製檔案，或在設定中另選資料夾。下次打開時會再試一次。".into()
+            } else {
+                "This app could not write to {chosen}, your Movies folder, or your Documents folder.\nThe recording is here:\n{path}\n\nOpen the folder to copy the file yourself, or pick another folder in Settings. This app will try again the next time it opens.".into()
+            },
+        );
     }
     map
 }

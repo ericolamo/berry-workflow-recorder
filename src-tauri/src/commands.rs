@@ -245,7 +245,14 @@ pub fn pick_save_folder(app: AppHandle) -> Result<Option<String>, String> {
 #[tauri::command]
 pub fn use_desktop_folder() -> String {
     let mut settings = settings_file::load();
-    settings.save_folder = None;
+    #[cfg(target_os = "macos")]
+    {
+        settings.save_folder = Some(paths::desktop_dir());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        settings.save_folder = None;
+    }
     settings_file::save(&settings);
     let folder = resolved_folder(&settings);
     if let Err(message) = recorder_core::probe_writable(&folder) {
@@ -498,6 +505,42 @@ fn latest_recording() -> Option<RecordingSnap> {
     })
 }
 
+#[cfg(target_os = "macos")]
+fn mac_marker_path() -> PathBuf {
+    paths::data_dir().join("mac-save-default")
+}
+
+#[cfg(target_os = "macos")]
+fn mac_movies_default() -> bool {
+    std::fs::read_to_string(mac_marker_path())
+        .map(|text| text.trim() == "movies")
+        .unwrap_or(false)
+}
+
+/// Existing installs with no folder chosen were saving to the Desktop.
+/// A brand-new Mac install is marked so later settings writes do not look
+/// like that upgrade.
+pub fn migrate_mac_save_folder() {
+    #[cfg(target_os = "macos")]
+    {
+        let marker = mac_marker_path();
+        if marker.is_file() {
+            return;
+        }
+        let _ = std::fs::create_dir_all(paths::data_dir());
+        if settings_file::exists() {
+            let mut settings = settings_file::load();
+            if settings.save_folder.is_none() {
+                settings.save_folder = Some(paths::desktop_dir());
+                settings_file::save(&settings);
+            }
+            let _ = std::fs::write(&marker, b"desktop");
+        } else {
+            let _ = std::fs::write(&marker, b"movies");
+        }
+    }
+}
+
 pub fn resolved_folder(settings: &Settings) -> PathBuf {
     if let Some(folder) = &settings.save_folder {
         if folder.is_dir() {
@@ -506,7 +549,13 @@ pub fn resolved_folder(settings: &Settings) -> PathBuf {
     }
     #[cfg(target_os = "macos")]
     {
-        let folder = paths::mac_movies_dir();
+        // A brand-new install has no settings file yet. An upgraded install
+        // stores the Desktop explicitly, so None here means Movies.
+        let folder = if settings_file::exists() && !mac_movies_default() {
+            paths::desktop_dir()
+        } else {
+            paths::mac_movies_dir()
+        };
         let _ = std::fs::create_dir_all(&folder);
         return folder;
     }

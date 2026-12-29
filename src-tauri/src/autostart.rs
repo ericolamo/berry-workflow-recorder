@@ -67,6 +67,7 @@ pub fn login_status() -> i32 {
 fn enable(exe: &Path) {
     let status = crate::mac_capture::login_set(true);
     if status >= 0 {
+        remove_legacy_agent();
         return;
     }
     let Some(home) = dirs::home_dir() else {
@@ -104,15 +105,26 @@ extern "C" {
 }
 
 #[cfg(target_os = "macos")]
-fn disable() {
-    let _ = crate::mac_capture::login_set(false);
+fn remove_legacy_agent() {
     let Some(home) = dirs::home_dir() else {
         return;
     };
     let path = home
         .join("Library/LaunchAgents")
         .join(format!("{LABEL}.plist"));
+    if !path.exists() {
+        return;
+    }
+    let _ = recorder_core::command("launchctl")
+        .args(["bootout", &format!("gui/{}/{}", uid(), LABEL)])
+        .status();
     let _ = std::fs::remove_file(path);
+}
+
+#[cfg(target_os = "macos")]
+fn disable() {
+    let _ = crate::mac_capture::login_set(false);
+    remove_legacy_agent();
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]

@@ -235,6 +235,8 @@ pub struct PatternError {
 /// Every choice is then fit inside the encoder cap so a very wide or tall
 /// desk stays within H.264 limits without changing the aspect ratio.
 pub fn scaled_output(canvas_w: u32, canvas_h: u32, resolution: Resolution) -> (u32, u32) {
+    // Layout already pads the canvas to even pixels. even_pair only trims a
+    // leftover odd edge, and it does not resize a frame that is already even.
     let w = canvas_w.max(2);
     let h = canvas_h.max(2);
     let chosen = match resolution {

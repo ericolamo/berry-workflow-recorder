@@ -40,10 +40,14 @@ pub fn encode_segment_args(
     output: &Path,
     settings: &EncodeSettings,
 ) -> Vec<String> {
-    // The pipe carries the raw frame. libx264 needs even output, so an odd
-    // capture is scaled up by one pixel rather than rejected.
-    let output_width = even_side(output_width);
-    let output_height = even_side(output_height);
+    // The pipe carries the raw frame. libx264 needs even output. An odd
+    // native frame is padded by one black pixel so Windows keeps every
+    // captured pixel. A real resize still scales to the chosen even size.
+    let even_width = even_side(output_width);
+    let even_height = even_side(output_height);
+    let native_odd = canvas_width == output_width
+        && canvas_height == output_height
+        && (canvas_width % 2 == 1 || canvas_height % 2 == 1);
     let mut args = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
@@ -61,10 +65,12 @@ pub fn encode_segment_args(
         "-i".into(),
         "pipe:0".into(),
         "-vf".into(),
-        if canvas_width == output_width && canvas_height == output_height {
+        if canvas_width == even_width && canvas_height == even_height {
             "format=yuv420p".into()
+        } else if native_odd {
+            format!("pad={even_width}:{even_height}:0:0:black,format=yuv420p")
         } else {
-            format!("scale={output_width}:{output_height}:flags=lanczos,format=yuv420p")
+            format!("scale={even_width}:{even_height}:flags=lanczos,format=yuv420p")
         },
         "-c:v".into(),
         "libx264".into(),
@@ -453,6 +459,26 @@ mod tests {
         assert!(args_contain_no_url(&args));
         assert!(!joined.contains("avfoundation"));
         assert!(!joined.contains("dshow"));
+        let even = encode_segment_args(
+            1920,
+            1080,
+            1920,
+            1080,
+            Path::new("seg.mp4"),
+            &EncodeSettings::production(),
+        );
+        assert!(even.iter().any(|arg| arg == "format=yuv420p"));
+        assert!(!even.iter().any(|arg| arg.contains("scale=")));
+        let odd = encode_segment_args(
+            1921,
+            1080,
+            1921,
+            1080,
+            Path::new("seg.mp4"),
+            &EncodeSettings::production(),
+        );
+        assert!(odd.iter().any(|arg| arg.contains("pad=1922:1080")));
+        assert!(!odd.iter().any(|arg| arg.contains("scale=")));
     }
 
     #[test]
