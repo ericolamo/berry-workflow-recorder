@@ -9,6 +9,8 @@
 #import <string.h>
 #import <unistd.h>
 
+void bwr_refresh_displays(void);
+
 static void copy_bgra_to_rgba(const uint8_t *src, size_t stride, uint32_t width, uint32_t height, uint8_t *dst) {
     for (uint32_t y = 0; y < height; y++) {
         const uint8_t *row = src + (size_t)y * stride;
